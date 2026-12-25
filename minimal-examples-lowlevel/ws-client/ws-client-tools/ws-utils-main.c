@@ -67,6 +67,8 @@ struct srv_session {
     int has_pending;
     int close_after_send;
     int saw_x_test_header;
+    int oversize_remaining;
+    int oversize_started;
 };
 
 static int g_srv_total_connect = 0;
@@ -111,6 +113,14 @@ static int srv_callback(struct lws *wsi, enum lws_callback_reasons reason,
             g_srv_total_recv_bytes += (int) len;
             if (lws_is_final_fragment(wsi) &&
                 lws_remaining_packet_payload(wsi) == 0) {
+                if (!pss->is_binary && pss->len == 13 &&
+                    !memcmp(&pss->buf[LWS_PRE], "SEND_OVERSIZE", 13)) {
+                    pss->len = 0;
+                    pss->oversize_remaining = MAX_MESSAGE_SIZE + 8192;
+                    pss->oversize_started = 0;
+                    lws_callback_on_writable(wsi);
+                    break;
+                }
                 pss->has_pending = 1;
                 /* 文本控制消息：CLOSE_ME 表示 echo 后断链 */
                 if (!pss->is_binary && pss->len == 8 &&
@@ -121,6 +131,36 @@ static int srv_callback(struct lws *wsi, enum lws_callback_reasons reason,
             }
             break;
         case LWS_CALLBACK_SERVER_WRITEABLE:
+            if (pss->oversize_remaining > 0) {
+                int chunk = pss->oversize_remaining > 10000 ? 10000 : pss->oversize_remaining;
+                enum lws_write_protocol wp;
+                if (!pss->oversize_started) {
+                    wp = (enum lws_write_protocol)(LWS_WRITE_TEXT | LWS_WRITE_NO_FIN);
+                    pss->oversize_started = 1;
+                } else if (pss->oversize_remaining > chunk) {
+                    wp = (enum lws_write_protocol)(LWS_WRITE_CONTINUATION | LWS_WRITE_NO_FIN);
+                } else {
+                    wp = LWS_WRITE_CONTINUATION;
+                }
+                memset(&pss->buf[LWS_PRE], 'X', (size_t) chunk);
+                n = lws_write(wsi, &pss->buf[LWS_PRE], (size_t) chunk, wp);
+                if (n < 0 || n < chunk) {
+                    lwsl_wsi_err(wsi, "server: short oversize write %d/%d", n, chunk);
+                    return -1;
+                }
+                pss->oversize_remaining -= chunk;
+                if (pss->oversize_remaining > 0) {
+                    lws_callback_on_writable(wsi);
+                } else {
+                    const char *marker = "AFTER_OVERSIZE";
+                    pss->len = (int) strlen(marker);
+                    memcpy(&pss->buf[LWS_PRE], marker, (size_t) pss->len);
+                    pss->is_binary = 0;
+                    pss->has_pending = 1;
+                    lws_callback_on_writable(wsi);
+                }
+                break;
+            }
             if (!pss->has_pending) break;
             n = lws_write(wsi, &pss->buf[LWS_PRE], (size_t) pss->len,
                           pss->is_binary ? LWS_WRITE_BINARY : LWS_WRITE_TEXT);
@@ -248,9 +288,14 @@ static void stop_server(void)
 typedef struct ClientCtx {
     int conn_success;
     int conn_error;
+    int conn_error_state_bad;   /* CONNECT_ERROR 回调时运行时状态未清空 */
     int recv_count;
     int writeable_count;
     int disconnect_count;
+    int disconnect_state_bad;   /* DISCONNECTED 回调时运行时状态未清空 */
+
+    /* 各事件业务回调返回值, 默认 0 表示继续; 负数表示请求断开 */
+    int event_ret[WST_MSGTYPE_DISCONNECTED + 1];
 
     /* 待发送 */
     int pending_send;       /* 1 表示 WRITEABLE 时取 send_buf */
@@ -282,6 +327,10 @@ static int evt_callback(unsigned short idx, int msgType)
             break;
         case WST_MSGTYPE_CONNECT_ERROR:
             c->conn_error++;
+            if (w->wsi != NULL || w->sendBuf != NULL ||
+                w->sendBufLen != NULL || w->maxSendBufLen != 0) {
+                c->conn_error_state_bad++;
+            }
             break;
         case WST_MSGTYPE_RECEIVED:
             if (w->recvBuf && w->recvBufLen > 0 &&
@@ -295,8 +344,13 @@ static int evt_callback(unsigned short idx, int msgType)
         case WST_MSGTYPE_WRITEABLE:
             c->writeable_count++;
             if (c->pending_send) {
-                if (c->send_len > 0) {
-                    memcpy(w->sendBuf, c->send_buf, (size_t) c->send_len);
+                int copy_len = c->send_len;
+                if (copy_len < 0) copy_len = 0;
+                if (copy_len > (int) sizeof(c->send_buf)) {
+                    copy_len = (int) sizeof(c->send_buf);
+                }
+                if (copy_len > 0) {
+                    memcpy(w->sendBuf, c->send_buf, (size_t) copy_len);
                 }
                 *w->sendBufLen = c->send_len;
                 w->bufDataType = c->send_type;
@@ -308,9 +362,18 @@ static int evt_callback(unsigned short idx, int msgType)
             break;
         case WST_MSGTYPE_DISCONNECTED:
             c->disconnect_count++;
+            if (w->wsi != NULL || w->recvBuf != NULL || w->recvBufLen != 0 ||
+                w->sendBuf != NULL || w->sendBufLen != NULL ||
+                w->maxSendBufLen != 0) {
+                c->disconnect_state_bad++;
+            }
             break;
         default:
             break;
+    }
+    if (msgType >= WST_MSGTYPE_INIT_SUCCESS &&
+        msgType <= WST_MSGTYPE_DISCONNECTED) {
+        return c->event_ret[msgType];
     }
     return 0;
 }
@@ -349,8 +412,10 @@ static void reset_client(int idx, const char *uri, char uri_type)
 static void queue_send(int idx, const void *data, int len, int type)
 {
     ClientCtx *c = &g_clientCtx[idx];
-    if (len > (int) sizeof(c->send_buf)) len = (int) sizeof(c->send_buf);
-    if (data && len > 0) memcpy(c->send_buf, data, (size_t) len);
+    int copy_len = len;
+    if (copy_len < 0) copy_len = 0;
+    if (copy_len > (int) sizeof(c->send_buf)) copy_len = (int) sizeof(c->send_buf);
+    if (data && copy_len > 0) memcpy(c->send_buf, data, (size_t) copy_len);
     c->send_len = len;
     c->send_type = type;
     c->pending_send = 1;
@@ -430,6 +495,15 @@ static void test_connect_error_unreachable(void)
     EXPECT("connect_error: 不可达端口触发 CONNECT_ERROR", ok);
     EXPECT("connect_error: 未触发 CONNECT_SUCCESS",
            g_clientCtx[idx].conn_success == 0);
+    EXPECT("connect_error: 回调前运行时状态已清空",
+           g_clientCtx[idx].conn_error_state_bad == 0);
+    EXPECT("connect_error: 事件后 wsi 为 NULL", g_clients[idx].wsi == NULL);
+    rc = WstSend(&g_clients[idx]);
+    EXPECT("connect_error: 事件后 WstSend 拒绝 => WST_INPUT_NULL",
+           rc == WST_INPUT_NULL);
+    rc = WstDisconnect(&g_clients[idx]);
+    EXPECT("connect_error: 事件后 WstDisconnect 拒绝 => WST_INPUT_NULL",
+           rc == WST_INPUT_NULL);
 }
 
 static void test_invalid_uri(void)
@@ -590,6 +664,15 @@ static void test_server_initiated_close(void)
     /* 服务端 echo 后 return -1 触发关闭，客户端应收到 DISCONNECTED */
     EXPECT("server-close: 收到 DISCONNECTED 通知",
            wait_until(&g_clientCtx[idx].disconnect_count, 1, 3000));
+    EXPECT("server-close: DISCONNECTED 回调前状态已清空",
+           g_clientCtx[idx].disconnect_state_bad == 0);
+    EXPECT("server-close: 断开后 wsi 为 NULL", g_clients[idx].wsi == NULL);
+    int rc = WstSend(&g_clients[idx]);
+    EXPECT("server-close: 断开后 WstSend 拒绝 => WST_INPUT_NULL",
+           rc == WST_INPUT_NULL);
+    rc = WstDisconnect(&g_clients[idx]);
+    EXPECT("server-close: 断开后 WstDisconnect 拒绝 => WST_INPUT_NULL",
+           rc == WST_INPUT_NULL);
 }
 
 static void test_custom_headers(void)
@@ -751,6 +834,248 @@ static void test_path_with_subpath(void)
     }
 }
 
+static void test_clamp_send_len(void)
+{
+    int idx = 14;
+    char uri[64];
+    snprintf(uri, sizeof(uri), "ws://127.0.0.1:%d/", TEST_PORT_WS);
+    if (!do_connect_and_wait(idx, uri, URI_TYPE_IPV4, 3000)) {
+        EXPECT("clamp-send-len: 建链", 0);
+        return;
+    }
+
+    ClientCtx *c = &g_clientCtx[idx];
+
+    // 负数长度应置 0 并跳过发送, 连接保持可用
+    int target_w = c->writeable_count + 1;
+    queue_send(idx, NULL, -5, LWS_WRITE_TEXT);
+    EXPECT("clamp-send-len: WstSend 返回 SUCCESS",
+           WstSend(&g_clients[idx]) == WST_SUCCESSFUL);
+    EXPECT("clamp-send-len: 负数长度触发 WRITEABLE",
+           wait_until(&c->writeable_count, target_w, 2000));
+    EXPECT("clamp-send-len: 负数长度未产生发送数据",
+           c->recv_count == 0);
+
+    // 超长长度应截断到 MAX_PAYLOAD_SIZE 后发送, 且连接仍可用
+    unsigned char *buf = malloc(MAX_PAYLOAD_SIZE);
+    if (!buf) { EXPECT("clamp-send-len: malloc", 0); return; }
+    memset(buf, 'A', MAX_PAYLOAD_SIZE);
+    int target_recv = c->recv_count + 1;
+    queue_send(idx, buf, MAX_PAYLOAD_SIZE + 100, LWS_WRITE_TEXT);
+    EXPECT("clamp-send-len: 超长 WstSend 返回 SUCCESS",
+           WstSend(&g_clients[idx]) == WST_SUCCESSFUL);
+    EXPECT("clamp-send-len: 超长长度截断后收到回显",
+           wait_until(&c->recv_count, target_recv, 4000));
+    EXPECT("clamp-send-len: 回显长度为 MAX_PAYLOAD_SIZE",
+           c->last_recv_len == MAX_PAYLOAD_SIZE);
+    free(buf);
+
+    const char *msg = "still-alive";
+    EXPECT("clamp-send-len: 后续正常消息仍可 echo",
+           do_send_and_wait_echo(idx, msg, (int) strlen(msg), LWS_WRITE_TEXT, 3000));
+
+    WstDisconnect(&g_clients[idx]);
+    wait_until(&c->disconnect_count, 1, 3000);
+}
+
+static void test_text_overflow_discard(void)
+{
+    int idx = 15;
+    char uri[64];
+    snprintf(uri, sizeof(uri), "ws://127.0.0.1:%d/", TEST_PORT_WS);
+    if (!do_connect_and_wait(idx, uri, URI_TYPE_IPV4, 3000)) {
+        EXPECT("text-overflow: 建链", 0);
+        return;
+    }
+
+    ClientCtx *c = &g_clientCtx[idx];
+    int target_recv = c->recv_count + 1;
+    queue_send(idx, "SEND_OVERSIZE", 13, LWS_WRITE_TEXT);
+    EXPECT("text-overflow: WstSend 返回 SUCCESS",
+           WstSend(&g_clients[idx]) == WST_SUCCESSFUL);
+    EXPECT("text-overflow: 超限消息丢弃后收到后续正常消息",
+           wait_until(&c->recv_count, target_recv, 8000));
+    EXPECT("text-overflow: 未回调超限消息尾部",
+           c->recv_count == target_recv &&
+           c->last_recv_len == 14 &&
+           !memcmp(c->last_recv, "AFTER_OVERSIZE", 14));
+
+    const char *msg = "after-drop";
+    EXPECT("text-overflow: 后续正常消息仍可 echo",
+           do_send_and_wait_echo(idx, msg, (int) strlen(msg), LWS_WRITE_TEXT, 3000));
+
+    WstDisconnect(&g_clients[idx]);
+    wait_until(&c->disconnect_count, 1, 3000);
+}
+
+static void test_callback_return_positive_normalized(void)
+{
+    int idx = 0;
+    char uri[64];
+    snprintf(uri, sizeof(uri), "ws://127.0.0.1:%d/", TEST_PORT_WS);
+
+    reset_client(idx, uri, URI_TYPE_IPV4);
+    ClientCtx *c = &g_clientCtx[idx];
+    // 正数返回值在协议回调出口收敛为0, 不应触发断开
+    c->event_ret[WST_MSGTYPE_CONNECT_SUCCESS] = 7;
+
+    EXPECT("callback-ret: CONNECT_SUCCESS 返回正数仍可建链",
+           WstConnect(&g_clients[idx]) == WST_SUCCESSFUL);
+    EXPECT("callback-ret: 建链回调已到达",
+           wait_until(&c->conn_success, 1, 3000));
+    poll_for(50);
+    EXPECT("callback-ret: CONNECT_SUCCESS 正数不触发断开",
+           c->disconnect_count == 0 && g_clients[idx].wsi != NULL);
+
+    // WRITEABLE 返回正数同样按0处理, 本次发送仍应正常完成
+    c->event_ret[WST_MSGTYPE_WRITEABLE] = 9;
+    const char *msg = "positive-ret-ok";
+    EXPECT("callback-ret: WRITEABLE 正数返回仍可发送并收到 echo",
+           do_send_and_wait_echo(idx, msg, (int) strlen(msg), LWS_WRITE_TEXT, 3000));
+    EXPECT("callback-ret: WRITEABLE 正数返回后连接保持",
+           c->disconnect_count == 0 && g_clients[idx].wsi != NULL);
+
+    WstDisconnect(&g_clients[idx]);
+    EXPECT("callback-ret: 正数测试后正常断开",
+           wait_until(&c->disconnect_count, 1, 3000));
+}
+
+static void test_callback_return_connect_success_negative(void)
+{
+    int idx = 0;
+    char uri[64];
+    snprintf(uri, sizeof(uri), "ws://127.0.0.1:%d/", TEST_PORT_WS);
+
+    reset_client(idx, uri, URI_TYPE_IPV4);
+    ClientCtx *c = &g_clientCtx[idx];
+    c->event_ret[WST_MSGTYPE_CONNECT_SUCCESS] = -1;
+
+    EXPECT("callback-ret: CONNECT_SUCCESS 返回负数发起建链",
+           WstConnect(&g_clients[idx]) == WST_SUCCESSFUL);
+    EXPECT("callback-ret: CONNECT_SUCCESS 回调已到达",
+           wait_until(&c->conn_success, 1, 3000));
+    // lws 将 CLIENT_ESTABLISHED 非0返回转成握手失败, 后续是 CONNECT_ERROR 而非 DISCONNECTED
+    EXPECT("callback-ret: CONNECT_SUCCESS 返回负数被 lws 按建链失败处理",
+           wait_until(&c->conn_error, 1, 3000));
+    EXPECT("callback-ret: 建链失败不重复触发 DISCONNECTED",
+           c->disconnect_count == 0);
+    EXPECT("callback-ret: 建链拒绝后运行时状态已清空",
+           g_clients[idx].wsi == NULL);
+    EXPECT("callback-ret: 建链拒绝后 WstSend 返回 WST_INPUT_NULL",
+           WstSend(&g_clients[idx]) == WST_INPUT_NULL);
+}
+
+static void test_callback_return_received_negative(void)
+{
+    int idx = 0;
+    char uri[64];
+    snprintf(uri, sizeof(uri), "ws://127.0.0.1:%d/", TEST_PORT_WS);
+    if (!do_connect_and_wait(idx, uri, URI_TYPE_IPV4, 3000)) {
+        EXPECT("callback-ret: RECEIVED 建链", 0);
+        return;
+    }
+
+    ClientCtx *c = &g_clientCtx[idx];
+    c->event_ret[WST_MSGTYPE_RECEIVED] = -1;
+    const char *msg = "close-on-recv";
+    EXPECT("callback-ret: RECEIVED 返回负数前可发送数据",
+           do_send_and_wait_echo(idx, msg, (int) strlen(msg), LWS_WRITE_TEXT, 3000));
+    EXPECT("callback-ret: RECEIVED 返回负数触发断开",
+           wait_until(&c->disconnect_count, 1, 3000));
+    EXPECT("callback-ret: RECEIVED 断开后 wsi 为 NULL",
+           g_clients[idx].wsi == NULL);
+}
+
+static void test_callback_return_writeable_negative(void)
+{
+    int idx = 0;
+    char uri[64];
+    snprintf(uri, sizeof(uri), "ws://127.0.0.1:%d/", TEST_PORT_WS);
+    if (!do_connect_and_wait(idx, uri, URI_TYPE_IPV4, 3000)) {
+        EXPECT("callback-ret: WRITEABLE 建链", 0);
+        return;
+    }
+
+    ClientCtx *c = &g_clientCtx[idx];
+    int srv_bytes_before = g_srv_total_recv_bytes;
+    int target_w = c->writeable_count + 1;
+    c->event_ret[WST_MSGTYPE_WRITEABLE] = -1;
+    queue_send(idx, "MUST_NOT_SEND", 13, LWS_WRITE_TEXT);
+
+    EXPECT("callback-ret: WRITEABLE 返回负数前可调用 WstSend",
+           WstSend(&g_clients[idx]) == WST_SUCCESSFUL);
+    EXPECT("callback-ret: WRITEABLE 回调已到达",
+           wait_until(&c->writeable_count, target_w, 2000));
+    EXPECT("callback-ret: WRITEABLE 返回负数触发断开",
+           wait_until(&c->disconnect_count, 1, 3000));
+    poll_for(50);
+    EXPECT("callback-ret: WRITEABLE 返回负数未发送本次数据",
+           g_srv_total_recv_bytes == srv_bytes_before);
+    EXPECT("callback-ret: WRITEABLE 断开后 wsi 为 NULL",
+           g_clients[idx].wsi == NULL);
+}
+
+static void test_callback_return_terminal_ignored(void)
+{
+    int idx = 0;
+    char uri[64];
+
+    // 连接失败已是终结路径; CONNECT_ERROR 返回负数不应产生重复终结事件
+    snprintf(uri, sizeof(uri), "ws://127.0.0.1:1/");
+    reset_client(idx, uri, URI_TYPE_IPV4);
+    ClientCtx *c = &g_clientCtx[idx];
+    c->event_ret[WST_MSGTYPE_CONNECT_ERROR] = -1;
+    c->event_ret[WST_MSGTYPE_DISCONNECTED] = -1;
+
+    EXPECT("callback-ret: CONNECT_ERROR 场景可发起连接",
+           WstConnect(&g_clients[idx]) == WST_SUCCESSFUL);
+    EXPECT("callback-ret: CONNECT_ERROR 回调已到达",
+           wait_until(&c->conn_error, 1, 6000));
+    poll_for(100);
+    EXPECT("callback-ret: CONNECT_ERROR 返回负数不触发重复回调",
+           c->conn_error == 1 && c->disconnect_count == 0);
+    EXPECT("callback-ret: CONNECT_ERROR 后 wsi 为 NULL",
+           g_clients[idx].wsi == NULL);
+
+    // DISCONNECTED 返回负数时连接已关闭, 只应回调一次且无重复事件
+    snprintf(uri, sizeof(uri), "ws://127.0.0.1:%d/", TEST_PORT_WS);
+    reset_client(idx, uri, URI_TYPE_IPV4);
+    c = &g_clientCtx[idx];
+    c->event_ret[WST_MSGTYPE_DISCONNECTED] = -1;
+    if (!do_connect_and_wait(idx, uri, URI_TYPE_IPV4, 3000)) {
+        EXPECT("callback-ret: DISCONNECTED 建链", 0);
+        return;
+    }
+    EXPECT("callback-ret: DISCONNECTED 场景主动断开",
+           WstDisconnect(&g_clients[idx]) == WST_SUCCESSFUL);
+    EXPECT("callback-ret: DISCONNECTED 回调已到达",
+           wait_until(&c->disconnect_count, 1, 3000));
+    poll_for(100);
+    EXPECT("callback-ret: DISCONNECTED 返回负数不触发重复回调",
+           c->disconnect_count == 1 && c->conn_error == 0);
+    EXPECT("callback-ret: DISCONNECTED 后 wsi 为 NULL",
+           g_clients[idx].wsi == NULL);
+}
+
+static void test_duplicate_connect_rejected(void)
+{
+    int idx = 0;
+    char uri[64];
+    snprintf(uri, sizeof(uri), "ws://127.0.0.1:%d/", TEST_PORT_WS);
+    if (!do_connect_and_wait(idx, uri, URI_TYPE_IPV4, 3000)) {
+        EXPECT("dup-connect: 建链", 0);
+        return;
+    }
+    EXPECT("dup-connect: 重复 WstConnect 被拒绝",
+           WstConnect(&g_clients[idx]) == WST_ALREADY_CONNECTED);
+    const char *msg = "still-first-conn";
+    EXPECT("dup-connect: 原连接仍可 echo",
+           do_send_and_wait_echo(idx, msg, (int) strlen(msg), LWS_WRITE_TEXT, 3000));
+    WstDisconnect(&g_clients[idx]);
+    EXPECT("dup-connect: 断开正常",
+           wait_until(&g_clientCtx[idx].disconnect_count, 1, 3000));
+}
+
 /* ===================== 测试编排 ===================== */
 
 static void run_all_tests(void)
@@ -772,6 +1097,14 @@ static void run_all_tests(void)
     test_echo_binary();
     test_echo_large();
     test_empty_writeable();
+    test_clamp_send_len();
+    test_text_overflow_discard();
+    test_callback_return_positive_normalized();
+    test_callback_return_connect_success_negative();
+    test_callback_return_received_negative();
+    test_callback_return_writeable_negative();
+    test_callback_return_terminal_ignored();
+    test_duplicate_connect_rejected();
     test_server_initiated_close();
     test_custom_headers();
     test_path_with_subpath();
