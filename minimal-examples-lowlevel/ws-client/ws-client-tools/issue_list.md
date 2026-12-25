@@ -118,7 +118,7 @@
 
 ### [ ] P1-02 TLS 默认禁用证书和主机名校验
 
-- 状态: 确认(代码待定); README 已注明默认关闭校验且仅适合测试.
+- 状态: 保持现状(用户决定): 改动会影响现有使用中的产品; README 已注明默认关闭校验且仅适合测试.
 - 位置: `ws-utils.c`: `create_ws_connection()`
 - 事实: 对 `wss://`/`https://` 固定设置 `LCCSCF_ALLOW_SELFSIGNED | LCCSCF_SKIP_SERVER_CERT_HOSTNAME_CHECK | LCCSCF_ALLOW_INSECURE`.
 - 修复建议: 默认启用证书链和主机名校验, 仅提供显式 `allowSelfSigned`/`insecure` 测试选项; 提供 CA 路径配置.
@@ -126,7 +126,7 @@
 
 ### [ ] P1-03 mTLS 配置不完整
 
-- 状态: 确认(代码待定); README 已改为如实描述 `certPath` 能力.
+- 状态: 存疑(用户决定): 当前仅使用 .pem 证书, 故仅设置客户端证书文件; 是否拆分 CA/私钥待确认. README 已改为如实描述 `certPath` 能力.
 - 位置: `ws-utils.c`: `create_vhost()`, `create_ws_connection()`; `ws-utils.h`: `certPath`
 - 事实: `certPath` 只映射 `client_ssl_cert_filepath`, 未设置私钥与 CA 路径; OpenSSL 客户端只有 `private_key_filepath` 非空才加载私钥; 同一 URI 复用 vhost 时新 `certPath` 被忽略.
 - 修复建议: 拆分 `caPath`/`clientCertPath`/`clientKeyPath`(及可选密码/校验策略).
@@ -134,7 +134,7 @@
 
 ### [ ] P1-04 vhost 生命周期和 context 选项位置问题
 
-- 状态: 确认(代码待定)
+- 状态: 保持现状(用户决定): vhost 创建后随 context 共享直到进程退出, 预期不销毁; 同一 URI 不会使用两套证书.
 - 位置: `ws-utils.c`: `create_vhost()`, `create_ws_connection()`, `WstInit()`
 - 事实: vhost 名称使用完整 `serverUri`(含 path/query); 命中已有 vhost 后不同 TLS/cert 配置被静默忽略; vhost 只增不销毁; `LWS_SERVER_OPTION_EXPLICIT_VHOSTS`/`LWS_SERVER_OPTION_DO_SSL_GLOBAL_INIT` 是 context 级选项却设置在 vhost 参数上; URI 解析失败也会留下无用 vhost.
 - 修复建议: context 级选项放到 context info; 按 host + TLS 配置分组或固定 vhost; URI 解析成功后再建 vhost; `WstDeinit()` 统一销毁.
@@ -142,7 +142,7 @@
 
 ### [ ] P1-05 URI 解析不严格
 
-- 状态: 修正(代码待定); README 已注明 `serverUriType` 需与 URI 一致且不自动判定.
+- 状态: 待修复(用户决定尝试修复); README 已注明 `serverUriType` 需与 URI 一致且不自动判定.
 - 位置: `ws-utils.c`: `ParseServerUrl()`, `create_ws_connection()`; `ws-utils.h`
 - 事实:
   - 端口用 `atoi()`: 不检查非数字/空/负/溢出/范围; `atoi("abc")` 得 0.
@@ -155,7 +155,7 @@
 
 ### [ ] P1-06 IPv6 的 `Host`/`Origin` 生成错误
 
-- 状态: 确认(代码待定)
+- 状态: 待修复(用户决定尝试修复).
 - 位置: `ws-utils.c`: `create_ws_connection()`
 - 事实: `authority` 用 `"%s:%d"` 拼接, IPv6 得到 `::1:443` 而非 `[::1]:443`; `origin` 只是 `host:port`, 缺少 scheme.
 - 修复建议: IPv6 加方括号; `Origin` 按规范生成 `scheme://host[:port]` 或由调用者配置/置 NULL.
@@ -163,7 +163,7 @@
 
 ### [ ] P1-07 自定义 HTTP 头缺少边界/控制字符校验
 
-- 状态: 确认(代码待定); 日志侧 `%.*s` 限长已随 P0-05 落地.
+- 状态: 待修复(用户决定尝试修复); 日志侧 `%.*s` 限长已随 P0-05 落地.
 - 位置: `ws-utils.c`: `ws_client_callback_append_header()`; `ws-utils.h`: `WstHttpHeader`, `customHeaders`
 - 事实: 头域固定容量(名称 128, 值 256, 最多 8 个); 未校验 NUL 结尾与 CR/LF/控制字符; 5.x lws 会拒绝 C0 控制字符但 v4.3.10 直接复制原始字节; 名称缺冒号时 lws 自动补, 示例可工作.
 - 修复建议: wrapper 层校验 token 规则/控制字符/容量/NUL 结尾; 明确添加失败时的连接错误上报.
@@ -224,7 +224,7 @@
 
 ### [ ] P1-13 每连接固定缓存偏大, 默认 timeout 偏激进
 
-- 状态: 文档已同步, 代码待定
+- 状态: 保持现状, 记录业务需求: 业务层要求超时后强制返回; 代码待定(缓存/超时分离).
 - 位置: `ws-utils.c`: `SessionData`, `WstInit()`; `ws-utils.h`: `MAX_PAYLOAD_SIZE`, `MAX_MESSAGE_SIZE`
 - 文档已同步: README 新增"内存与限制"小节, 说明常量含义, 每连接约 110KB 与 3 秒超时.
 - 代码待定: 接收缓存按需分配或可配置上限; 连接建立/握手/业务空闲超时分离; 评估默认值.
@@ -282,7 +282,7 @@
 
 - 状态: 已修复(README 已重写)
 - 修复内容:
-  - 移除"基于 v4.3"表述, 改为当前仓库描述.
+  - 版本表述: 恢复为"基于 libwebsockets v4.3.3 适配"(原表述含义是代码针对 v4.3.3 适配), 并注明随当前主仓库(5.x)构建.
   - 删除不存在的 `ws-utils-srv-tls-main.c` 与 `ws-client-tools-srv-tls` 目标相关章节.
   - 删除 `LWS_LOG_STDOUT` 环境变量说法(代码未读取), 按实际行为描述 `log2file`.
   - 修正 `certPath` 能力描述(仅客户端证书文件, 双向认证未完整支持).

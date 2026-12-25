@@ -1,3 +1,4 @@
+#include <errno.h>
 #include <limits.h>
 #include <stdio.h>
 #include <stdlib.h>
@@ -437,6 +438,8 @@ int WstInit(EventCallback eventCallback, Log2File log2file)
     g_contextInfo.port = CONTEXT_PORT_NO_LISTEN;
     g_contextInfo.protocols = g_protocols;
     g_contextInfo.pt_serv_buf_size = MAX_PAYLOAD_SIZE;
+
+    // 以下超时时间基于业务层要求设置
     g_contextInfo.connect_timeout_secs = WST_CONNECT_TIMEOUT_SECS; // 连接超时时间
     g_contextInfo.timeout_secs = WST_CONNECT_TIMEOUT_SECS; // 超时时间
 
@@ -478,27 +481,51 @@ struct lws_vhost *create_vhost(const char *vhost_name, const char *certPath, cha
     return lws_create_vhost(g_context, &create_info);
 }
 
+// 严格解析端口: 只允许 1..65535 的十进制数字, 拒绝空串/符号/尾部垃圾/溢出
+static int ws_parse_port(const char *s, int *port)
+{
+    char *end = NULL;
+    long v;
+
+    if (s == NULL || s[0] < '0' || s[0] > '9') return -1; // 空串或带符号
+    errno = 0;
+    v = strtol(s, &end, 10);
+    if (errno != 0 || end == s || *end != '\0') return -1; // 非数字或尾部垃圾
+    if (v < 1 || v > 65535) return -1;                     // 越界
+    *port = (int) v;
+    return 0;
+}
+
 int ParseServerUrl(const char *serverUri, char *addr, int *port, char *path)
 {
     if (!serverUri || !addr || !port || !path) { return -1; }
 
-    const char *pos = serverUri;
+    // 1. scheme 白名单: 必须带 scheme, 且只接受 ws/wss/http/https
+    const char *protocol_sep = strstr(serverUri, "://");
+    if (protocol_sep == NULL) return -1;
+    size_t scheme_len = (size_t) (protocol_sep - serverUri);
 
-    int default_port = 80; // 跳过协议头，同时确定默认端口
-    const char *protocol_sep = strstr(pos, "://");
-    if (protocol_sep) {
-        if (!strncmp(serverUri, WS_SCHEME_WSS, strlen(WS_SCHEME_WSS)) ||
-            !strncmp(serverUri, WS_SCHEME_HTTPS, strlen(WS_SCHEME_HTTPS))) {
-            default_port = 443; // wss/https 默认端口为 443
-        }
-        pos = protocol_sep + 3;
+    int default_port;
+    if (scheme_len == 2 && !strncmp(serverUri, WS_SCHEME_WS, 2)) {
+        default_port = 80;
+    } else if (scheme_len == 3 && !strncmp(serverUri, WS_SCHEME_WSS, 3)) {
+        default_port = 443;
+    } else if (scheme_len == 4 && !strncmp(serverUri, WS_SCHEME_HTTP, 4)) {
+        default_port = 80;
+    } else if (scheme_len == 5 && !strncmp(serverUri, WS_SCHEME_HTTPS, 5)) {
+        default_port = 443;
+    } else {
+        return -1; // 非法 scheme, 如 wssx://
     }
+
+    const char *pos = protocol_sep + 3;
 
     // 2. 查找 Host 和 Path 的分界点
     const char *path_start = strchr(pos, '/');
     size_t host_len;
     if (path_start) {
         host_len = (size_t) (path_start - pos);
+        if (strlen(path_start) >= WS_GENERAL_LEN_256) return -1; // path 超长
         snprintf(path, WS_GENERAL_LEN_256, "%s", path_start);
     } else {
         host_len = strlen(pos);
@@ -507,25 +534,41 @@ int ParseServerUrl(const char *serverUri, char *addr, int *port, char *path)
 
     // 3. 在 Host 部分查找端口号
     char host_tmp[WS_GENERAL_LEN_128] = {0};
-    if (host_len >= sizeof(host_tmp)) return -1;
+    if (host_len == 0 || host_len >= sizeof(host_tmp)) return -1; // 空 host 或超长
     memcpy(host_tmp, pos, host_len);
 
+    if (strchr(host_tmp, '@') != NULL) return -1; // userinfo 不允许
+
     if (host_tmp[0] == '[') {
-        // IPv6 格式：[addr] 或 [addr]:port
+        // IPv6 格式: [addr] 或 [addr]:port, ']' 之后只允许 ':port'
         char *bracket_end = strchr(host_tmp, ']');
-        if (!bracket_end) return -1;
+        if (bracket_end == NULL) return -1;
         *bracket_end = '\0';
+        size_t ip_len = strlen(host_tmp + 1);
+        if (ip_len == 0 || ip_len >= WS_GENERAL_LEN_128) return -1;
         snprintf(addr, WS_GENERAL_LEN_128, "%s", host_tmp + 1); // 去掉前置 '['
-        char *p = strchr(bracket_end + 1, ':');
-        *port = p ? atoi(p + 1) : default_port;
+
+        const char *rest = bracket_end + 1;
+        if (*rest == '\0') {
+            *port = default_port;
+        } else if (*rest == ':') {
+            if (ws_parse_port(rest + 1, port) != 0) return -1;
+        } else {
+            return -1; // ']' 后只允许 :port
+        }
     } else {
+        // 非方括号 host: 不允许出现 '[' 或 ']', 冒号只允许一个且后面必须是合法端口
+        if (strchr(host_tmp, '[') != NULL || strchr(host_tmp, ']') != NULL) return -1;
         char *port_sep = strchr(host_tmp, ':');
         if (port_sep) {
+            if (strchr(port_sep + 1, ':') != NULL) return -1; // 如 host:80:90
             *port_sep = '\0';
-            *port = atoi(port_sep + 1);
+            if (ws_parse_port(port_sep + 1, port) != 0) return -1;
         } else {
             *port = default_port;
         }
+        size_t hostn_len = strlen(host_tmp);
+        if (hostn_len == 0 || hostn_len >= WS_GENERAL_LEN_128) return -1;
         snprintf(addr, WS_GENERAL_LEN_128, "%s", host_tmp);
     }
 

@@ -1,6 +1,6 @@
 # ws-client-tools
 
-基于 libwebsockets 封装的 WebSocket 客户端工具库, 提供简洁的回调驱动接口.
+基于 libwebsockets v4.3.3 适配的 WebSocket 客户端工具库(当前随主仓库 5.x 构建), 提供简洁的回调驱动接口.
 
 用于业务层通过本接口完成 TTS/ASR/推送媒体流/接收媒体流等业务.
 
@@ -11,7 +11,7 @@
 | `ws-utils.h` | 公共头文件, 定义结构体, 错误码, 消息类型, 函数接口 |
 | `ws-utils.c` | 工具实现 |
 | `ws-utils-main.c` | 调用示例 + 全量自测(内置 echo 服务端) |
-| `issue_list.txt` | 评审问题清单与修复状态 |
+| `issue_list.md` | 评审问题清单与修复状态 |
 
 ## 构建
 
