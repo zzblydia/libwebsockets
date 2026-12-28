@@ -42,12 +42,22 @@ int WstInit(EventCallback eventCallback, Log2File log2file);
 int WstConnect(WstClient *client);
 ```
 
-- 填写 `WstClient.serverUri`(完整 URI, 如 `wss://ip:port/path`, 需 NUL 结尾)后调用; `serverUriType` 需与 URI 一致(当前不自动判定).
+- 调用方应确保 `serverUri` 和 `certPath` 都在各自的 256 字节数组内以 NUL 结尾. 使用 `snprintf` 时检查返回值.
+- 使用小写 `ws://`, `wss://`, `http://`, `https://` 和合法的十进制端口. 明文默认端口为 80, TLS 默认端口为 443. 端口范围为 1..65535. 省略路径时使用 /, 例如 `ws://localhost?x=1` 的请求目标为 `/?x=1`. IPv6 字面量必须加方括号. 主机最多 127 字节. 路径和查询串中的非 ASCII 字符应使用百分号编码.
+- `serverUriType` 按 URI 填写 `URI_TYPE_IPV4`, `URI_TYPE_IPV6` 或 `URI_TYPE_DOMAIN`. 接口检查该字段的范围, 实际地址类型由 URI 确定.
+- `ws` 和 `wss` 发起 WebSocket 握手. `http` 和 `https` 根据 `WstClient.httpMethod` 发起普通 HTTP 请求. 清零初始化默认为 `WST_HTTP_POST`, GET 设置为 `WST_HTTP_GET`. 当前仅选择请求方法, 业务请求体的传递接口和 HTTP 响应事件尚未提供.
 - 连接为异步: 成功上报 `WST_MSGTYPE_CONNECT_SUCCESS`, 失败上报 `WST_MSGTYPE_CONNECT_ERROR`(之后不会再收到 `WST_MSGTYPE_DISCONNECTED`).
-- 设计决策: 不引入显式状态机; 连接可用性以 `wsi != NULL` 为判断. 重复调用 `WstConnect` 会返回 `WST_ALREADY_CONNECTED` 并打印 error 日志, 旧连接不受影响, 见 issue_list P0-01.
-- TLS 连接(`wss://` / `https://`)会按 URI 创建/复用 vhost; 默认关闭服务器证书与主机名校验(测试用途), 生产需自行收紧, 见 issue_list P1-02/P1-04.
-- `certPath` 当前只映射客户端证书文件路径; 双向认证(私钥/CA)未完整支持, 见 issue_list P1-03.
-- `WstSend()`/`WstDisconnect()` 只检查 `wsi` 非 NULL. 建议只在收到 `CONNECT_SUCCESS` 后发送, 见 issue_list P0-01/P1-08.
+- 同一个 `WstClient` 只能发起一路连接. 建链中, 已连接或异步关闭中再次调用返回 `WST_ALREADY_CONNECTED`. 终结事件后可重连.
+- 明文使用默认 vhost. TLS 按完整 `serverUri` 查找或创建 vhost. TLS 域名连接使用禁用 IPv6 的 vhost. TLS 默认关闭服务器证书与主机名校验, 见 issue_list P1-02/P1-04.
+- 当前仅支持单向证书: `certPath` 只映射 `client_ssl_cert_filepath`, 未配置客户端私钥与 CA, 无法完成双向认证(mTLS), 见 issue_list P1-03.
+- `WstSend()`/`WstDisconnect()` 只检查 `wsi` 非 NULL. 建议只在收到 `CONNECT_SUCCESS` 后发送; 主动断开后到收到 `DISCONNECTED` 前不要调用 `WstSend()`/`WstDisconnect()`, 见 issue_list P1-08.
+
+### 自定义握手头
+
+- `LWS_CALLBACK_CLIENT_APPEND_HANDSHAKE_HEADER` 处理时读取 `customHeaders` 的当前值. `WstConnect()` 时可留空, 在握手处理读取前填入. 填写和读取须在同一事件循环线程串行进行.
+- 按数组顺序添加头域, 遇到空名称停止, 可用满 8 项.
+- 名称必须是 HTTP token, 允许一个尾随冒号, 如 `X-Test` 或 `X-Test:`. 包括可选冒号在内最多 127 字节. 值可为空, 最多 255 字节, 禁止 C0 控制字符(含 CR, LF, TAB)和 DEL. 名称和值都必须在各自数组内以 NUL 结尾.
+- 握手时逐项校验. 校验失败会记录头域索引, 跳过该项并继续握手. 通过校验的头域如果被 lws 写入接口拒绝, 则中止握手并上报一次 `WST_MSGTYPE_CONNECT_ERROR`. 回调期间可通过 `recvBuf` 和 `recvBufLen` 读取原因 `custom header append failed`.
 
 ### 事件驱动
 
@@ -68,7 +78,7 @@ int WstSend(WstClient *wstClient);
 - 触发一次可写回调. 在 `WST_MSGTYPE_WRITEABLE` 事件中, 向 `wstClient->sendBuf` 写入数据并设置 `*wstClient->sendBufLen`; 同时设置 `wstClient->bufDataType` 为 `LWS_WRITE_TEXT` 或 `LWS_WRITE_BINARY`.
 - `sendBuf`/`sendBufLen`/`maxSendBufLen` 仅在该次 `WRITEABLE` 回调期间有效.
 - 长度约束: 负数长度按 0 处理(不发送); 超过 `MAX_PAYLOAD_SIZE` 截断并告警.
-- 多次 `WstSend` 会合并为一次 `WRITEABLE`, 没有排队/背压语义, 见 issue_list P2-07.
+- 多次 `WstSend` 会合并为一次 `WRITEABLE`, 没有排队/背压语义, 见 issue_list P1-08.
 - `wsi` 为 NULL(未连接或已断开)时返回 `WST_INPUT_NULL`.
 
 ### 断开连接
@@ -77,9 +87,58 @@ int WstSend(WstClient *wstClient);
 int WstDisconnect(WstClient *client);
 ```
 
-- 异步断开; lws 会发送默认 1000 的 Close 帧.
+- 异步断开; 只通知 lws 关闭, lws 会发送默认 1000 的 Close 帧.
+- `wstClient->wsi` 保留到 `WST_MSGTYPE_DISCONNECTED` 或 `WSI_DESTROY` 处理时清空.
+- 必须等到 `WST_MSGTYPE_DISCONNECTED` 后才能重连, 复用或释放 `WstClient`; 关闭期间不要调用 `WstSend()`/`WstDisconnect()`.
 - 不支持自定义关闭状态码/原因, 也不提供对端关闭状态码/原因, 见 issue_list P1-01.
-- `wsi` 为 NULL 时返回 `WST_INPUT_NULL`.
+- `wsi` 为 NULL(未连接或已断开)时返回 `WST_INPUT_NULL`.
+
+### 双向认证(mTLS)参考实现
+
+当前库仅支持单向证书: `certPath` 只映射 `client_ssl_cert_filepath`, 没有设置客户端私钥和 CA, 无法完成 mTLS. 如需扩展, 可参考下面的字段映射和调用修改(当前仓库尚未实现).
+
+1. `WstClient` 增加证书配置字段(示例):
+
+```c
+typedef struct {
+    ...
+    char caPath[WS_GENERAL_LEN_256];            // 校验服务端证书的 CA 文件路径
+    char clientCertPath[WS_GENERAL_LEN_256];    // 客户端证书链文件路径
+    char clientKeyPath[WS_GENERAL_LEN_256];     // 客户端私钥文件路径
+    char clientKeyPassword[WS_GENERAL_LEN_256]; // 私钥口令, 无口令填空串
+} WstClient;
+```
+
+2. 在 `create_vhost()` 中映射 lws 客户端 TLS 字段.
+
+```c
+if (caPath[0] != '\0') {
+    create_info.client_ssl_ca_filepath = caPath;
+}
+if (clientCertPath[0] != '\0') {
+    create_info.client_ssl_cert_filepath = clientCertPath;
+}
+if (clientKeyPath[0] != '\0') {
+    create_info.client_ssl_private_key_filepath = clientKeyPath;
+}
+if (clientKeyPassword[0] != '\0') {
+    create_info.client_ssl_private_key_password = clientKeyPassword;
+}
+```
+
+3. 在 `WstConnect()` 设置 TLS 连接标志时开启证书校验.
+
+```c
+// 使用 CA 校验服务端证书链和主机名; 仅测试自签服务端时才考虑额外加 LCCSCF_ALLOW_SELFSIGNED
+conn_info.ssl_connection = LCCSCF_USE_SSL;
+```
+
+注意事项:
+
+- 若客户端证书与私钥合并在同一个 PEM 文件中, `clientCertPath` 与 `clientKeyPath` 可以指向同一路径; 更推荐分开存放.
+- 当前 `WstConnect()` 按完整 `serverUri` 复用 TLS vhost. 同一 URI 切换 CA/证书/私钥配置会被复用逻辑忽略, 见 issue_list P1-04.
+- 私钥文件建议权限 `0600`, 不要将私钥内容或口令写入日志.
+- 参考代码只说明 lws 字段映射, 未在当前库中实现.
 
 ## 回调消息类型
 
@@ -106,19 +165,20 @@ int WstDisconnect(WstClient *client);
 
 - 调用者负责填写的配置字段: `callbackIndex`, `serverUri`, `serverUriType`, `certPath`, `customHeaders`.
 - 库维护的运行时字段: `wsi`, `clientIp/Port`, `serverIp/Port`, `bufDataType`, `sendBuf/sendBufLen/maxSendBufLen`, `recvBuf/recvBufLen`. `recvBuf`/`sendBuf` 仅在对应事件回调期间有效.
-- 终结事件 `CONNECT_ERROR` 和 `DISCONNECTED` 回调期间, 库已清空 `wstClient->wsi` 及收发缓冲区指针, 回调内可以释放或复用该 `WstClient`.
+- 终结回调前清空当前连接的 `wsi` 和发送指针. `DISCONNECTED` 同时清空接收指针. `CONNECT_ERROR` 的接收指针仅在回调内有效. 终结回调内可以释放或复用该 `WstClient`.
 - 非终结事件 `CONNECT_SUCCESS`, `RECEIVED`, `WRITEABLE` 回调期间, `WstClient` 必须保持有效, 不可释放或复用, 直到收到终结事件.
+- 主动调用 `WstDisconnect()` 后, `wsi` 在 `DISCONNECTED` 前保持非空; 期间 `WstClient` 也必须保持有效, 不可提前释放或复用.
 - 终结事件回调期间调用 `WstSend()` / `WstDisconnect()` 会因 `wsi` 为空返回 `WST_INPUT_NULL`.
-- 会话归属唯一来源是 `WstConnect` 作为 opaque 传入 lws 的 `WstClient`, 本库回调中通过 `lws_get_opaque_user_data()` 取回; 正常路径下必然可取到, 取回为 NULL 属于库内部 bug, 库会记录错误并关闭连接以暴露问题.
+- 会话归属唯一来源是 `WstConnect` 作为 opaque 传入 lws 的 `WstClient`, 本库回调中通过 `lws_get_opaque_user_data()` 取回; 终结事件前解除绑定. 自定义头写入失败后, lws 若再投递连接错误, 库会忽略已解绑连接的重复通知.
 - `WstClient` 无初始化函数, 调用者需先清零/初始化(尤其 `customHeaders`, 以 `name` 空字符串表示结束), 见 issue_list P1-10.
 
 ### 事件顺序(当前实现)
 
-- `WstConnect()` 之后: 要么 `CONNECT_SUCCESS`, 要么 `CONNECT_ERROR`; 两者与 `DISCONNECTED` 在连接失败路径上互斥.
+- `WstConnect()` 返回成功后, 要么 `CONNECT_SUCCESS`, 要么 `CONNECT_ERROR`; 两者与 `DISCONNECTED` 在连接失败路径上互斥.
 - 建链成功后: `WRITEABLE`/`RECEIVED` 按需触发; 连接断开后最多上报一次 `DISCONNECTED`.
 - `CONNECT_SUCCESS` 回调返回负数时, lws 按拒绝建链处理, 后续上报 `CONNECT_ERROR`.
-- 断开或失败后 `wstClient->wsi` 被清空, `WstSend()`/`WstDisconnect()` 返回 `WST_INPUT_NULL`.
-- 设计决策: 不引入显式状态机; 可用性判断依赖 `wsi` 是否非 NULL. 重复 `WstConnect` 会返回 `WST_ALREADY_CONNECTED`, 见 issue_list P0-01/P1-08.
+- 断开或失败后收到终结事件时 `wstClient->wsi` 被清空, 之后 `WstSend()`/`WstDisconnect()` 返回 `WST_INPUT_NULL`; 主动 `WstDisconnect()` 后到 `DISCONNECTED` 前 `wsi` 仍非空.
+- 可用性判断依赖 `wsi` 是否非 NULL. 生命周期约束见 issue_list P1-08.
 
 ### 错误码
 
@@ -129,21 +189,21 @@ int WstDisconnect(WstClient *client);
 | `WST_INPUT_NULL` | 1 | 入参为 NULL 或连接不存在 |
 | `WST_DOUBLE_INIT` | 2 | 重复初始化 |
 | `WST_CREATE_CONTEXT_FAILED` | 3 | 创建 context 失败 |
-| `WST_CONNECT_FAILED` | 4 | 建链发起失败 |
-| `WST_CONNECT_FAILED_IP_TYPE_WRONG` | 5 | `serverUriType` 越界 |
-| `WST_ALREADY_CONNECTED` | 6 | 已有活跃连接, 重复建链被拒绝 |
+| `WST_CONNECT_FAILED` | 4 | 输入校验失败或建链发起失败 |
+| `WST_CONNECT_FAILED_IP_TYPE_WRONG` | 5 | `serverUriType` 超出 [URI_TYPE_IPV4, URI_TYPE_BUTT) |
+| `WST_ALREADY_CONNECTED` | 6 | 重复建链被拒绝 |
 
 ### 内存与限制
 
 - `MAX_PAYLOAD_SIZE` = 10240: 即 lws `rx_buffer_size`, 单次 RECEIVE 回调最大投递字节数.
-- `MAX_MESSAGE_SIZE` = 102400: 文本消息重组上限; 超限整条消息被丢弃(仅日志, 无错误事件), 见 issue_list P0-03.
+- `MAX_MESSAGE_SIZE` = 102400: 文本消息重组上限; 超限整条消息被丢弃(仅日志, 无错误事件).
 - 每连接 `SessionData` 固定约 110KB(发送缓冲约 10KB + 文本缓存约 100KB), 见 issue_list P1-13.
 - 连接超时默认 3 秒, 见 issue_list P1-13.
 
 ### 日志说明
 
-- 发送文本 payload 与完整 `serverUri` 会原样写入日志, 可能包含敏感信息; 该行为按要求保留, 代码内已加风险备注, 见 issue_list P0-05.
-- 库日志尽量携带 `[idx N]` 前缀, `N` 为 `WstClient.callbackIndex`, 用于标识上层业务会话.
+- 发送文本 payload 与完整 `serverUri` 会原样写入日志, 可能包含敏感信息; 该行为按要求保留, 代码内已加风险备注.
+- 库日志尽量携带 `idx N` 前缀, `N` 为 `WstClient.callbackIndex`, 用于标识上层业务会话.
 - `WstInit()` 设置的日志级别作用于进程内 lws 全局.
 
 ## 使用示例
@@ -183,7 +243,7 @@ while (1) { WstPoll(); }
 
 ## 自测程序
 
-`ws-utils-main.c` 在同进程内拉起一个 ws/wss echo 服务端, 对 `ws-utils.c` 做端到端测试. 直接运行 `./bin/ws-client-tools`, 期望 `Tests failed: 0`. 覆盖:
+`ws-utils-main.c` 在同进程内拉起一个 ws/wss echo 服务端. 在构建目录运行 `./bin/ws-client-tools`, 检查 `Tests failed: 0` 和 TLS 用例是否执行. 完整用例覆盖:
 
 - 参数校验: `WstInit/WstConnect/WstSend/WstDisconnect` 的 NULL/越界场景
 - 生命周期: 建链, 不可达端口的 CONNECT_ERROR, 非法 URI, 主动断开, 服务端发起断开
@@ -191,19 +251,41 @@ while (1) { WstPoll(); }
 - 发送长度收敛: 负数置 0, 超限截断到 `MAX_PAYLOAD_SIZE`
 - 文本超限丢弃: 超限分片消息被整体丢弃, 后续正常消息不受影响
 - 回调返回值: 各事件回调返回正数/负数时的归一化与关闭行为
-- 自定义头域: 握手附加 HTTP 头并由服务端校验
+- URI 和握手覆盖非法端口, 主机和方括号, 255 字节 URI, 省略路径的查询串及实际收到的 `Host` 和 `Origin`. 开启 IPv6 时用 `::1` 验证, TLS 可用时同时验证 wss.
+- 自定义头域覆盖名称和值的边界, 8 项满容量, 跳过非法项后继续握手, 以及异步连接发起后填写头域.
 - 多并发: 5 路连接独立 echo
+- vhost 选择覆盖明文域名和 IP 共用 `default`, TLS 完整 URI 命名和同 URI 重连复用.
 - TLS: wss + 自签证书
 - 性能: 100 次 round-trip 计时
 
-尚未覆盖: 正常文本分片重组, 大二进制消息多次 RECEIVE, 重复连接/重连, TLS 错误证书, Close 状态码/原因等, 见 issue_list P2-03.
+尚未覆盖: 正常文本分片重组, 大二进制消息多次 RECEIVE, TLS 错误证书, Close 状态码/原因等, 见 issue_list P2-03.
 
 服务端使用端口 17681 (ws) 与 17682 (wss), 证书自动从常见路径查找, 找不到则打印 `[SKIP]` 并跳过 wss 用例, 见 issue_list P2-02.
 
 ## TODO
 
-1. 在 `SessionData` 中保存 `WstClient *client`, 回调通过 `user` 访问, 终结事件前清空, 以解除 `WstClient` 与 `opaque_user_data` 的生命周期耦合.
+1. 在 `SessionData` 中保存 `WstClient *client`, 回调通过 `user` 访问, 终结事件前清空, 以解除 `WstClient` 与 `opaque_user_data` 的生命周期耦合. 需要搞清楚lws_set_opaque_user_data的生命周期。
 2. WstInit返回 lws_context*指针, 以实现多线程, 每个线程都调用WstInit和WstPoll.
 3. g_eventCallback由全局改为WstClient的结构体成员, 因为回调函数可能不一样.
 4. g_contextInfo由全局改为参数传递, 全局的意义可能不大.
 5. 当前ws和http协议的回调函数相同, 实际上回调事件不同, 应该使用不同的回调函数.
+6. 确认connect error和connect close 不可能先后出现
+7. http连接和websocket的连接， 关闭的方式是否相同
+
+## issue_list.md模板
+1.问题清单描述
+2.问题列表
+```
+| ID | 级别 | 状态 | 摘要 |
+```
+状态只需要几种，不要太多。
+
+3.问题详情
+```
+问题状态：
+代码位置：
+问题详情：
+修改建议：
+决策结果：
+人工解释：
+```

@@ -14,6 +14,11 @@ typedef enum {
     URI_TYPE_BUTT
 } UriType;
 
+typedef enum {
+    WST_HTTP_POST = 0,
+    WST_HTTP_GET
+} WstHttpMethod;
+
 typedef struct {
     char name[WS_GENERAL_LEN_128];  // 头域名，如 "Authorization"，空字符串表示结束
     char value[WS_GENERAL_LEN_256]; // 头域值，如 "Bearer xxxxx"
@@ -27,9 +32,9 @@ typedef struct {
     char serverIp[WS_GENERAL_LEN_128];  // 建立连接后记录使用的远端ip.
     unsigned short serverPort;      // 建立连接后记录使用的远端端口
 
-    char serverUriType; // 0:ipv4 1:ipv6 2:domain(可能包含非标准端口)
+    char serverUriType; // 取值必须合法, 建链时由 URI 判定实际地址类型.
     char serverUri[WS_GENERAL_LEN_256]; // 前缀必须为 wss/https/ws/http
-    char certPath[WS_GENERAL_LEN_256];  // 双向认证时客户端证书的路径(pem或者ca)
+    char certPath[WS_GENERAL_LEN_256]; // 客户端证书路径, 当前仅支持单向认证（映射 client_ssl_cert_filepath）.
 
     void *wsi;
 
@@ -43,6 +48,7 @@ typedef struct {
     int recvBufLen; // 实际接收的数据长度.
 
     WstHttpHeader customHeaders[WST_MAX_CUSTOM_HEADERS]; // 握手时附加的自定义 HTTP 头域，name 为空则表示结束
+    WstHttpMethod httpMethod; // 仅 HTTP 和 HTTPS 使用, 清零初始化时为 POST.
 } WstClient;
 
 typedef enum {

@@ -71,8 +71,14 @@ struct srv_session {
     int oversize_started;
 };
 
+static int g_http_requests;
+static int g_http_method;
 static int g_srv_total_connect = 0;
 static int g_srv_x_test_seen = 0;
+static int g_srv_x_skip_seen = 0;
+static char g_srv_host[WS_GENERAL_LEN_256];
+static char g_srv_origin[WS_GENERAL_LEN_256];
+static char g_srv_query[WS_GENERAL_LEN_256];
 static int g_srv_total_recv_bytes = 0;
 
 static int srv_callback(struct lws *wsi, enum lws_callback_reasons reason,
@@ -83,12 +89,25 @@ static int srv_callback(struct lws *wsi, enum lws_callback_reasons reason,
     int n;
 
     switch (reason) {
+        case LWS_CALLBACK_HTTP: {
+            char *uri;
+            int uri_len;
+            g_http_method = lws_http_get_uri_and_method(wsi, &uri, &uri_len);
+            g_http_requests++;
+            return -1; // 此用例在服务端核对请求行后关闭连接.
+        }
         case LWS_CALLBACK_FILTER_PROTOCOL_CONNECTION: {
-            /* 握手阶段，可读取自定义头 */
+            // 读取服务端实际收到的握手字段, 覆盖 lws 自动补全协议前缀的行为.
+            g_srv_host[0] = g_srv_origin[0] = g_srv_query[0] = '\0';
+            lws_hdr_copy(wsi, g_srv_host, sizeof(g_srv_host), WSI_TOKEN_HOST);
+            lws_hdr_copy(wsi, g_srv_origin, sizeof(g_srv_origin), WSI_TOKEN_ORIGIN);
+            lws_hdr_copy(wsi, g_srv_query, sizeof(g_srv_query), WSI_TOKEN_HTTP_URI_ARGS);
+            if (lws_hdr_custom_length(wsi, "x-skip:", sizeof("x-skip:") - 1) >= 0) {
+                g_srv_x_skip_seen++;
+            }
             int hlen = lws_hdr_custom_length(wsi, "x-test-header:", 14);
             if (hlen > 0 && hlen < (int) sizeof(hdr)) {
-                if (lws_hdr_custom_copy(wsi, hdr, sizeof(hdr),
-                                        "x-test-header:", 14) > 0) {
+                if (lws_hdr_custom_copy(wsi, hdr, sizeof(hdr), "x-test-header:", 14) > 0) {
                     g_srv_x_test_seen++;
                     lwsl_wsi_user(wsi, "server saw x-test-header: %s", hdr);
                 }
@@ -467,6 +486,9 @@ static void test_param_validation(void)
     EXPECT("connect: serverUriType 越界 => WST_CONNECT_FAILED_IP_TYPE_WRONG",
            rc == WST_CONNECT_FAILED_IP_TYPE_WRONG);
 
+    bad.serverUriType = (char) -1;
+    EXPECT("connect: 拒绝负地址类型", WstConnect(&bad) == WST_CONNECT_FAILED_IP_TYPE_WRONG);
+
     rc = WstSend(NULL);
     EXPECT("send: NULL 入参 => WST_INPUT_NULL", rc == WST_INPUT_NULL);
 
@@ -509,16 +531,40 @@ static void test_connect_error_unreachable(void)
 static void test_invalid_uri(void)
 {
     int idx = 0;
-    /* 极长的 host 段，触发 ParseServerUrl 失败 */
+    static const char *const invalid[] = {
+        "WS://localhost", "ws://localhost/%", "ws://localhost/?q=%AG", "localhost", "wssx://localhost", "ws://",
+        "ws://:80", "ws://user:pass@localhost",
+        "ws://localhost:", "ws://localhost:0", "ws://localhost:-1", "ws://localhost:+1",
+        "ws://localhost:65536", "ws://localhost:999999999999999999999", "ws://localhost:80x",
+        "ws://localhost:80:90", "ws://::1", "ws://[::1", "ws://[::1]junk", "ws://[::1]:",
+        "ws://[]", "ws://[hostname]", "ws://[127.0.0.1]", "ws://[:::1]", "ws://127.0.0.256",
+        "ws://bad host", "ws://host..name", "ws://localhost/#frag", "ws://localhost/a b",
+    };
+    for (size_t i = 0; i < LWS_ARRAY_SIZE(invalid); i++) {
+        reset_client(idx, invalid[i], URI_TYPE_IPV4);
+        EXPECT(invalid[i], WstConnect(&g_clients[idx]) == WST_CONNECT_FAILED && !g_clients[idx].wsi);
+    }
+
+    WstClient *client = &g_clients[idx];
     char uri[WS_GENERAL_LEN_256];
-    char host[WS_GENERAL_LEN_128 + 16];
-    memset(host, 'a', sizeof(host) - 1);
-    host[sizeof(host) - 1] = '\0';
-    snprintf(uri, sizeof(uri), "ws://%s/", host);
+    int prefix = snprintf(uri, sizeof(uri), "ws://127.0.0.1:%d/", TEST_PORT_WS);
+    memset(uri + prefix, 'x', sizeof(uri) - (size_t) prefix - 1);
+    uri[sizeof(uri) - 1] = '\0';
     reset_client(idx, uri, URI_TYPE_IPV4);
-    int rc = WstConnect(&g_clients[idx]);
-    EXPECT("connect: 非法 URI（host 过长）=> WST_CONNECT_FAILED",
-           rc == WST_CONNECT_FAILED);
+    int connected = WstConnect(client) == WST_SUCCESSFUL && wait_until(&g_clientCtx[idx].conn_success, 1, 3000);
+    EXPECT("connect: 255 字节 URI 建链", connected);
+    if (!connected) return;
+    WstDisconnect(client);
+    int closed = wait_until(&g_clientCtx[idx].disconnect_count, 1, 3000);
+    EXPECT("connect: 长 URI 正常断开", closed);
+    if (!closed) return;
+    reset_client(idx, "ws://localhost/", URI_TYPE_DOMAIN);
+    memset(client->serverUri, 'a', sizeof(client->serverUri));
+    memcpy(client->serverUri, "ws://", 5);
+    client->serverUri[5 + 63] = '.';
+    client->serverUri[5 + 127] = '.';
+    client->serverUri[5 + 128] = '\0'; // 域名长 63 + 1 + 63 + 1 = 128 字节, 超出 address 容量.
+    EXPECT("connect: host 过长", WstConnect(client) == WST_CONNECT_FAILED);
 }
 
 static int do_connect_and_wait(int idx, const char *uri, char uri_type, int timeout_ms)
@@ -675,6 +721,97 @@ static void test_server_initiated_close(void)
            rc == WST_INPUT_NULL);
 }
 
+static void test_authority(const char *host, const char *scheme)
+{
+    char authority[64], uri[96], origin[96];
+    const int idx = 5;
+    int tls = !strcmp(scheme, "wss") || !strcmp(scheme, "https");
+    snprintf(authority, sizeof(authority), "%s:%d", host, tls ? TEST_PORT_WSS : TEST_PORT_WS);
+    snprintf(uri, sizeof(uri), "%s://%s?x=1", scheme, authority);
+    snprintf(origin, sizeof(origin), "%s://%s", tls ? "https" : "http", authority);
+
+    int ok = do_connect_and_wait(idx, uri, URI_TYPE_DOMAIN, 5000); // 给 IPv6 URI 传域名类型, 验证以解析为准.
+    EXPECT(uri, ok);
+    if (!ok) return;
+    if (!tls) {
+        struct lws *wsi = g_clients[idx].wsi;
+        struct lws_context *context = lws_get_context(wsi);
+        struct lws_vhost *default_vhost = lws_get_vhost_by_name(context, "default");
+        EXPECT("authority: 明文连接使用默认 vhost", default_vhost && lws_get_vhost(wsi) == default_vhost);
+        EXPECT("authority: 明文 URI 未创建 vhost", lws_get_vhost_by_name(context, uri) == NULL);
+    }
+    EXPECT("authority: Host", !strcmp(g_srv_host, authority));
+    EXPECT("authority: Origin", !strcmp(g_srv_origin, origin));
+    EXPECT("authority: 无路径时保留查询串", !strcmp(g_srv_query, "x=1"));
+    WstDisconnect(&g_clients[idx]);
+    EXPECT("authority: 断开", wait_until(&g_clientCtx[idx].disconnect_count, 1, 3000));
+}
+
+static void test_http_method(const char *scheme, int port, int idx, WstHttpMethod method)
+{
+    char uri[64];
+    snprintf(uri, sizeof(uri), "%s://127.0.0.1:%d/method", scheme, port);
+    reset_client(idx, uri, URI_TYPE_IPV4);
+    WstClient *client = &g_clients[idx];
+    client->httpMethod = (WstHttpMethod) 99;
+    EXPECT("HTTP: 拒绝非法 method", WstConnect(client) == WST_CONNECT_FAILED && !client->wsi);
+    reset_client(idx, uri, URI_TYPE_IPV4);
+    if (method == WST_HTTP_GET) client->httpMethod = WST_HTTP_GET;
+    int target = g_http_requests + 1;
+    int received = WstConnect(client) == WST_SUCCESSFUL && wait_until(&g_http_requests, target, 3000);
+    EXPECT(uri, received && g_http_method == (method == WST_HTTP_GET ? LWSHUMETH_GET : LWSHUMETH_POST));
+    msec_t deadline = now_ms() + 3000;
+    while (client->wsi && now_ms() < deadline) poll_for(1);
+    EXPECT("HTTP: 服务端关闭后释放连接", !client->wsi);
+}
+
+static void test_invalid_headers(void)
+{
+    static const WstHttpHeader invalid_names[] = {
+        {":", "v"}, {"x-skip::", "v"}, {"x-skip:y", "v"}, {"bad name", "v"}, {"bad\tname", "v"}
+    };
+    static const WstHttpHeader invalid_values[] = {
+        {"x-skip", "bad\r"}, {"x-skip", "bad\n"}, {"x-skip", "bad\t"},
+        {"x-skip", "bad\x01"}, {"x-skip", "bad\x7f"}
+    };
+    const int idx = 5;
+    char uri[64];
+    snprintf(uri, sizeof(uri), "ws://127.0.0.1:%d/", TEST_PORT_WS);
+
+    for (int late = 0; late <= 1; late++) {
+        reset_client(idx, uri, URI_TYPE_IPV4);
+        WstClient *client = &g_clients[idx];
+        WstHttpHeader *headers = client->customHeaders;
+        int prev_seen = g_srv_x_test_seen;
+        int prev_skip_seen = g_srv_x_skip_seen;
+
+        if (!late) { // 第一轮在建链前放入无效名称, 第二轮在建链后才填写头域.
+            memcpy(headers, invalid_names, sizeof(invalid_names));
+            memset(headers[5].name, 'x', sizeof(headers[5].name));
+        }
+        int rc = WstConnect(client);
+        EXPECT("headers: 开始异步连接", rc == WST_SUCCESSFUL);
+        if (rc != WST_SUCCESSFUL) return;
+
+        if (late) {
+            memcpy(headers, invalid_values, sizeof(invalid_values));
+            memcpy(headers[5].name, "x-skip", sizeof("x-skip"));
+            memset(headers[5].value, 'v', sizeof(headers[5].value));
+        }
+        headers[6] = (WstHttpHeader) {"x-test-header", "valid-after-invalid"};
+
+        int connected = wait_until(&g_clientCtx[idx].conn_success, 1, 3000);
+        EXPECT("headers: 跳过无效头域后建链成功", connected && !g_clientCtx[idx].conn_error);
+        if (!connected) return;
+        EXPECT("headers: 服务端收到后续有效头域", g_srv_x_test_seen == prev_seen + 1);
+        EXPECT("headers: 服务端未收到应跳过的头域", g_srv_x_skip_seen == prev_skip_seen);
+        WstDisconnect(client);
+        int disconnected = wait_until(&g_clientCtx[idx].disconnect_count, 1, 3000);
+        EXPECT("headers: 正常断开", disconnected);
+        if (!disconnected) return;
+    }
+}
+
 static void test_custom_headers(void)
 {
     int idx = 5;
@@ -684,21 +821,20 @@ static void test_custom_headers(void)
     int prev_seen = g_srv_x_test_seen;
 
     reset_client(idx, uri, URI_TYPE_IPV4);
-    snprintf(g_clients[idx].customHeaders[0].name,
-             sizeof(g_clients[idx].customHeaders[0].name), "x-test-header:");
-    snprintf(g_clients[idx].customHeaders[0].value,
-             sizeof(g_clients[idx].customHeaders[0].value), "ws-utils-tools-1");
-    snprintf(g_clients[idx].customHeaders[1].name,
-             sizeof(g_clients[idx].customHeaders[1].name), "x-extra:");
-    snprintf(g_clients[idx].customHeaders[1].value,
-             sizeof(g_clients[idx].customHeaders[1].value), "extra-value");
+    WstHttpHeader *headers = g_clients[idx].customHeaders;
+    // 用满全部槽位, 首项覆盖含冒号的 127 字节名称和 255 字节值, 最后一项由服务端确认.
+    memset(headers[0].name, 'x', sizeof(headers[0].name) - 2);
+    headers[0].name[sizeof(headers[0].name) - 2] = ':';
+    memset(headers[0].value, 'v', sizeof(headers[0].value) - 1);
+    for (int i = 1; i < WST_MAX_CUSTOM_HEADERS - 1; i++) {
+        snprintf(headers[i].name, sizeof(headers[i].name), "x-empty-%d", i);
+    }
+    headers[WST_MAX_CUSTOM_HEADERS - 1] = (WstHttpHeader) {"x-test-header", "ws-utils-tools-1"};
 
     int rc = WstConnect(&g_clients[idx]);
     EXPECT("custom-headers: WstConnect 返回 SUCCESS", rc == WST_SUCCESSFUL);
-    EXPECT("custom-headers: 建链成功",
-           wait_until(&g_clientCtx[idx].conn_success, 1, 3000));
-    EXPECT("custom-headers: 服务端观察到 x-test-header",
-           g_srv_x_test_seen > prev_seen);
+    EXPECT("custom-headers: 建链成功", wait_until(&g_clientCtx[idx].conn_success, 1, 3000));
+    EXPECT("custom-headers: 服务端观察到 x-test-header", g_srv_x_test_seen > prev_seen);
 
     WstDisconnect(&g_clients[idx]);
     wait_until(&g_clientCtx[idx].disconnect_count, 1, 3000);
@@ -799,11 +935,16 @@ static void test_tls_echo(void)
     }
     int idx = 12;
     char uri[64];
-    snprintf(uri, sizeof(uri), "wss://127.0.0.1:%d/", TEST_PORT_WSS);
+    snprintf(uri, sizeof(uri), "wss://127.0.0.1:%d/echo?x=1", TEST_PORT_WSS);
     if (!do_connect_and_wait(idx, uri, URI_TYPE_IPV4, 5000)) {
         EXPECT("tls-echo: 建链", 0);
         return;
     }
+    struct lws *wsi = g_clients[idx].wsi;
+    struct lws_context *context = lws_get_context(wsi);
+    struct lws_vhost *vhost = lws_get_vhost_by_name(context, uri);
+    EXPECT("tls-echo: TLS vhost 使用完整 URI 命名", vhost && lws_get_vhost(wsi) == vhost);
+
     const char *msg = "hello-over-tls";
     int ok = do_send_and_wait_echo(idx, msg, (int) strlen(msg), LWS_WRITE_TEXT, 3000);
     EXPECT("tls-echo: 收到 echo", ok);
@@ -814,7 +955,16 @@ static void test_tls_echo(void)
                !memcmp(c->last_recv, msg, (size_t) c->last_recv_len));
     }
     WstDisconnect(&g_clients[idx]);
-    wait_until(&g_clientCtx[idx].disconnect_count, 1, 3000);
+    int disconnected = wait_until(&g_clientCtx[idx].disconnect_count, 1, 3000);
+    EXPECT("tls-echo: 断开后保留 URI 对应的 vhost", disconnected && vhost &&
+        lws_get_vhost_by_name(context, uri) == vhost);
+    if (!disconnected) return;
+
+    int reconnected = do_connect_and_wait(idx, uri, URI_TYPE_IPV4, 5000);
+    EXPECT("tls-echo: 相同 URI 重连时复用 vhost", reconnected && vhost && lws_get_vhost(g_clients[idx].wsi) == vhost);
+    if (!reconnected) return;
+    WstDisconnect(&g_clients[idx]);
+    EXPECT("tls-echo: 重连后正常断开", wait_until(&g_clientCtx[idx].disconnect_count, 1, 3000));
 }
 
 static void test_path_with_subpath(void)
@@ -1062,18 +1212,39 @@ static void test_duplicate_connect_rejected(void)
     int idx = 0;
     char uri[64];
     snprintf(uri, sizeof(uri), "ws://127.0.0.1:%d/", TEST_PORT_WS);
-    if (!do_connect_and_wait(idx, uri, URI_TYPE_IPV4, 3000)) {
-        EXPECT("dup-connect: 建链", 0);
-        return;
-    }
+    reset_client(idx, uri, URI_TYPE_IPV4);
+    WstClient *client = &g_clients[idx];
+    ClientCtx *ctx = &g_clientCtx[idx];
+    int started = WstConnect(client) == WST_SUCCESSFUL;
+    EXPECT("dup-connect: 发起连接", started);
+    if (!started) return;
+
+    struct lws *first_wsi = client->wsi;
+    EXPECT("dup-connect: 建链中拒绝重复连接并保留 wsi",
+        first_wsi && WstConnect(client) == WST_ALREADY_CONNECTED && client->wsi == first_wsi);
+    int connected = wait_until(&ctx->conn_success, 1, 3000);
+    EXPECT("dup-connect: 建链", connected);
+    if (!connected) return;
+
     EXPECT("dup-connect: 重复 WstConnect 被拒绝",
            WstConnect(&g_clients[idx]) == WST_ALREADY_CONNECTED);
     const char *msg = "still-first-conn";
     EXPECT("dup-connect: 原连接仍可 echo",
            do_send_and_wait_echo(idx, msg, (int) strlen(msg), LWS_WRITE_TEXT, 3000));
     WstDisconnect(&g_clients[idx]);
-    EXPECT("dup-connect: 断开正常",
-           wait_until(&g_clientCtx[idx].disconnect_count, 1, 3000));
+    EXPECT("dup-connect: 关闭中 wsi 保持非空", g_clients[idx].wsi != NULL);
+    EXPECT("dup-connect: 关闭中 WstConnect 被拒绝", WstConnect(&g_clients[idx]) == WST_ALREADY_CONNECTED);
+    int disconnected = wait_until(&ctx->disconnect_count, 1, 3000);
+    EXPECT("dup-connect: 断开正常", disconnected);
+    EXPECT("dup-connect: 断开后 wsi 为 NULL", client->wsi == NULL);
+    if (!disconnected || client->wsi) return;
+
+    started = WstConnect(client) == WST_SUCCESSFUL;
+    int reconnected = started && wait_until(&ctx->conn_success, 2, 3000);
+    EXPECT("dup-connect: 终结后同一客户端可重连", reconnected);
+    if (!reconnected) return;
+    WstDisconnect(client);
+    EXPECT("dup-connect: 重连后正常断开", wait_until(&ctx->disconnect_count, 2, 3000));
 }
 
 /* ===================== 测试编排 ===================== */
@@ -1093,6 +1264,19 @@ static void run_all_tests(void)
     /* 需要服务端的用例 */
     test_connect_error_unreachable();
     test_invalid_uri();
+    test_invalid_headers();
+    test_authority("127.0.0.1", "ws");
+    test_authority("localhost", "ws");
+    test_http_method("http", TEST_PORT_WS, 5, WST_HTTP_GET);
+    test_http_method("http", TEST_PORT_WS, 5, WST_HTTP_POST);
+    if (g_srv_has_wss) {
+        test_http_method("https", TEST_PORT_WSS, 5, WST_HTTP_GET);
+        test_http_method("https", TEST_PORT_WSS, 5, WST_HTTP_POST);
+    }
+#if defined(LWS_WITH_IPV6)
+    test_authority("[::1]", "ws");
+    if (g_srv_has_wss) test_authority("[::1]", "wss");
+#endif
     test_echo_text();
     test_echo_binary();
     test_echo_large();
@@ -1123,8 +1307,6 @@ int main(void)
         printf("[FATAL] 启动内置服务端失败\n");
         return 2;
     }
-    /* 让服务端 listen 完成 */
-    poll_for(50);
 
     run_all_tests();
 
