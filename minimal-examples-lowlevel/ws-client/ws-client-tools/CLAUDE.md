@@ -76,7 +76,7 @@ cmake --build build-wst-check --target ws-client-tools-dt -j6
 1. `WstConnect()` 在创建 vhost 前校验 `httpMethod`. 清零时默认 POST, 显式指定 `WST_HTTP_GET` 时使用 GET. 两种协议均绑定 `HttpCallback`. 禁止自动跟随重定向, 避免向其他地址重发自定义头或正文.
 2. 在 `CLIENT_APPEND_HANDSHAKE_HEADER` 中, GET 只追加自定义头. POST 先用一次 `WRITEABLE` 获取 `httpContentType` 和正文, 校验实际长度在 0 到 `MAX_PAYLOAD_SIZE` 之间. 负返回值或长度非法时上报一次 `CONNECT_ERROR`. 优先写入必需的 `Content-Length`, 再写入可选的 MIME 类型和自定义头. `httpContentType` 为空或未写入时允许使用自定义的 `Content-Type`. 两种方法均跳过重复类型, 自定义的 `Content-Length` 和 `Transfer-Encoding`.
 3. 非空 POST 标记正文待发送并调度可写. `CLIENT_HTTP_WRITEABLE` 清除待发送标记并用 `LWS_WRITE_HTTP_FINAL` 写一次正文. 额外可写通知不重复发送. `WstSend()` 拒绝为 HTTP 追加数据.
-4. 收到 `ESTABLISHED_CLIENT_HTTP` 时先保存 `httpStatusCode`, 再复用地址查询和 `CONNECT_SUCCESS`. 此时允许业务层按名称读取响应头. `RECEIVE_CLIENT_HTTP` 调用 `lws_http_client_read()`, `RECEIVE_CLIENT_HTTP_READ` 将正文按二进制块交付给 `RECEIVED`.
+4. 收到 `ESTABLISHED_CLIENT_HTTP` 时先保存 `httpStatusCode`, 逐项上报 `HTTP_RESPONSE_HEADER`, 再复用地址查询和 `CONNECT_SUCCESS`. `RECEIVE_CLIENT_HTTP` 调用 `lws_http_client_read()`, `RECEIVE_CLIENT_HTTP_READ` 将正文按二进制块交付给 `RECEIVED`.
 5. `http_prepare_request()` 和 `HttpCallback()` 的本地错误分支直接调用 `ws_client_callback_connect_error()` 传递错误原因, 随即返回 `WST_FAILED`. 连接错误或响应头前断开时通知 `CONNECT_ERROR`. 响应完成或已建立后关闭时通知 `DISCONNECTED`. 终结回调前清空句柄并解绑 opaque, 后续事件不重复通知.
 6. 运行本地回归. HTTP 和 HTTPS 均检查 GET 多次读取, 含 NUL 字节的 POST 回显, 头域和终结事件. HTTP 另检查空 POST, 长度超限, 不可达端口, 提前关闭和业务中止接收.
 
@@ -90,7 +90,8 @@ CLIENT_APPEND_HANDSHAKE_HEADER
 CLIENT_HTTP_WRITEABLE
     lws_write()                       发送请求体
 ESTABLISHED_CLIENT_HTTP
-    CONNECT_SUCCESS                   判断 httpStatusCode, 调用 WstGetHttpResponseHeader 复制所需字段
+    HTTP_RESPONSE_HEADER              逐项上报, 业务层按需复制字段
+    CONNECT_SUCCESS                   判断 httpStatusCode, 可使用已保存的字段
 RECEIVE_CLIENT_HTTP                   可重复
     lws_http_client_read()
         RECEIVE_CLIENT_HTTP_READ      每块正文触发一次
@@ -113,8 +114,8 @@ GET 跳过取正文和发正文两步. 空 POST 仍取一次正文, 长度为 0 
 ### HTTP 响应头和跨连接传递长头域
 
 1. 构建自测程序要求启用 `LWS_WITH_CUSTOM_HEADERS`. v4.3.3 私有头读取接口不支持 HTTP/2 子流, HTTP 客户端指定 HTTP/1.1. 在客户端和本地测试服务端分别设置 `pt_serv_buf_size` 和 `max_http_header_data` 为 16384 字节, 为 10240 字节的值和其余头域留出空间. 正文和 WebSocket 消息限制不变.
-2. `WstConnect()` 拒绝重复连接后再清零新请求的 `httpStatusCode`. 收到 HTTP 响应后状态码保留至下次发起连接. 在同步调用业务 `CONNECT_SUCCESS` 期间打开 `HttpSessionData.headersAvailable`, 返回后立即关闭.
-3. `WstGetHttpResponseHeader()` 检查 HTTP 会话归属和回调阶段, 将字段名转换为小写并补齐冒号. 对内置头读取首个 fragment, 对私有头使用 `lws_hdr_custom_length()` 和 `lws_hdr_custom_copy()`. 允许先用 NULL 和 0 查询长度. 复制须留出 NUL 的空间, 缺失或容量不足返回 `WST_FAILED`.
-4. 业务层判断状态码, 按需保存响应值并指定下一次请求的字段名. `WstClient.longHeader` 借用业务层缓冲区, 在发起连接前填写并保持到建立成功或收到终结事件. WebSocket 配置长头域时禁止自动跟随重定向. 复用前由业务层更新或清空此字段. 工具层不保存厂商配置或管理 token.
+2. `WstConnect()` 拒绝重复连接后再清零新请求的 `httpStatusCode`. 收到 HTTP 响应后状态码保留至下次发起连接. 在 `WstClientMsgType` 末尾追加 `WST_MSGTYPE_HTTP_RESPONSE_HEADER`, 沿用 `EventCallback` 和 `callbackIndex` 投递.
+3. 对内置头读取首个 fragment. 使用 `lws_hdr_custom_name_foreach()` 遍历私有头, 按名称去重后用 `lws_hdr_custom_copy()` 取得首值. 通过 `WstClient.httpResponseHeader` 提供小写名称, 值和字节数, 名称长度不含尾随冒号. 当前回调返回前由业务层按需复制, 回调结束后清空事件指针. 回调返回负数时停止上报并通知 `CONNECT_ERROR`.
+4. 业务层在 `CONNECT_SUCCESS` 中判断状态码, 使用已保存的值并指定下一次请求的字段名. `WstClient.longHeader` 借用业务层缓冲区, 在发起连接前填写并保持到建立成功或收到终结事件. WebSocket 配置长头域时禁止自动跟随重定向. 复用前由业务层更新或清空此字段. 工具层不保存厂商配置或管理 token.
 5. HTTP 和 WebSocket 共用头域校验和追加逻辑. 长头域按显式长度发送, 随后处理原有 8 项短头域. 可选头域失败只告警并跳过, 不记录值. HTTP 请求体的长度仍由工具层控制.
-6. 运行本地回归, 检查 POST 收到 201 和空正文时复制长私有头, 改名后通过 WS 和 WSS 发送并逐字节校验. 同时检查 HTTP GET 携带长头域, 403 状态码, 读取阶段, 容量不足及非法头域跳过.
+6. 在 `ws-utils-dt.c` 验证 POST 收到 201 和空正文时复制长私有头, 改名后通过 WS 和 WSS 发送并逐字节校验. 同时检查内置头, 空值, 同名首值, 403 响应, 事件顺序和业务中止上报. 按本地回归步骤验证.

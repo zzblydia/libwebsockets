@@ -34,6 +34,13 @@ typedef struct {
     int valueLen; // 有效字节数, 不含 NUL, 不得超过 WST_MAX_LONG_HEADER_VALUE.
 } WstLongHttpHeader;
 
+typedef struct {
+    const char *name; // 小写名称, 按 nameLen 读取, 不含尾随冒号, 不保证以 NUL 结尾.
+    int nameLen;
+    const char *value; // 按 valueLen 读取, 缓冲区额外提供结尾 NUL.
+    int valueLen; // 不含结尾 NUL, 空值为 0.
+} WstHttpResponseHeader;
+
 // 首次使用时用 WstClient client = {0} 初始化, 再填写配置. 发起连接后保持对象地址和 callbackIndex 不变.
 // 连接期间不得清零, 释放或复用对象. 进入 CONNECT_ERROR 或 DISCONNECTED 回调后即可释放或复用.
 typedef struct {
@@ -68,6 +75,8 @@ typedef struct {
     unsigned int httpStatusCode; // HTTP 响应状态码, 在 CONNECT_SUCCESS 前设置, 下次发起连接时清零.
     WstLongHttpHeader longHeader; // HTTP 和 WebSocket 均可使用, 在 WstConnect 前填写, 复用时按需清空.
     uint16_t httpKeepWarmSecs; // 仅 HTTP(S) GET 使用. 0 禁用复用, 非 0 表示允许复用并设置空闲保留秒数.
+    // 仅在 HTTP_RESPONSE_HEADER 回调内借用, 其他时间为 NULL. 需要留存时在回调内复制.
+    const WstHttpResponseHeader *httpResponseHeader;
 } WstClient;
 
 typedef enum {
@@ -89,6 +98,7 @@ typedef enum {
     WST_MSGTYPE_RECEIVED,
     WST_MSGTYPE_WRITEABLE,
     WST_MSGTYPE_DISCONNECTED,
+    WST_MSGTYPE_HTTP_RESPONSE_HEADER,
 } WstClientMsgType;
 
 typedef int (*EventCallback)(unsigned short callbackIndex, int msgType);
@@ -97,10 +107,6 @@ typedef void (*Log2File)(int level, const char *line);
 int WstInit(EventCallback eventCallback, Log2File log2file); // 只允许调用一次;log2file为空则输出到标准输出
 
 int WstConnect(WstClient *client);
-
-// 仅在 HTTP 的 CONNECT_SUCCESS 回调中读取首个同名响应头. 传 NULL 和 0 查询长度, 复制时须为 NUL 留位.
-// 成功返回不含 NUL 的字节数. 缺失, 缓冲区不足或调用时机错误时返回 WST_FAILED, 不截断.
-int WstGetHttpResponseHeader(WstClient *client, const char *name, char *value, int capacity);
 
 int WstPoll(void); // 原样返回 lws_service 的结果, 调用方控制轮询间隔.
 

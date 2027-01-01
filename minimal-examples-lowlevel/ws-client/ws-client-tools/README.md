@@ -60,33 +60,41 @@ int WstConnect(WstClient *client);
 
 1. 在调用 `WstConnect()` 前准备好 POST 正文. 生成请求头时会自动触发一次 `WST_MSGTYPE_WRITEABLE`. 将正文写入 `sendBuf`, 设置 `*sendBufLen` 为 0 到 `maxSendBufLen` 之间的字节数. 0 表示空 POST, 长度非法或回调返回负数时中止请求并上报 `CONNECT_ERROR`. GET 跳过这个事件.
 2. POST 可在 `WRITEABLE` 回调中同时填写 `httpContentType` 和正文. `httpContentType` 只填 MIME 类型值, 最多 255 字节, 以 NUL 结尾. 该字段在复用客户端时保留, 不再使用时将首字节置 0. 库先按实际正文长度写入 `Content-Length`, 再写入 `Content-Type` 和其他自定义头. `httpContentType` 为空或写入失败时, 可沿用 `customHeaders` 中的 `Content-Type`. 只发送第一个成功写入的类型. HTTP 发送忽略 `bufDataType`, 跳过自定义的 `Content-Length` 和 `Transfer-Encoding`, 不自动跟随重定向.
-3. 收到响应头时, 工具先保存 `client->httpStatusCode`, 再触发 `CONNECT_SUCCESS`. 即使状态码是 403 也会通知该事件, 业务层自行判断请求是否成功. 状态码保留到下次发起连接时清零.
+3. 收到响应头时, 工具先保存 `client->httpStatusCode`, 再逐项上报 `WST_MSGTYPE_HTTP_RESPONSE_HEADER`, 最后触发 `CONNECT_SUCCESS`. 403 等 HTTP 响应也走此流程, 业务层自行判断状态码. 状态码保留到下次发起连接时清零.
 4. 响应正文通过零次或多次 `RECEIVED` 逐块交付, `bufDataType` 为 `LWS_WRITE_BINARY`. 每次只读取 `recvBufLen` 字节, 文本或 JSON 需要自行拼接.
-5. 响应完成或收到响应头后连接关闭时上报一次 `DISCONNECTED`. 该事件本身无法保证正文完整. 连接失败或响应头到达前断开时上报 `CONNECT_ERROR`. 两种终结事件均可释放或复用客户端.
+5. 响应完成或 HTTP 连接成功后关闭时上报一次 `DISCONNECTED`. 该事件本身无法保证正文完整. 建立失败时上报 `CONNECT_ERROR`. 两种终结事件均可释放或复用客户端.
 
-#### 读取 HTTP 响应头
+#### HTTP 响应头事件
 
-```c
-int WstGetHttpResponseHeader(WstClient *client, const char *name, char *value, int capacity);
-```
-
-- 仅在 HTTP 或 HTTPS 的 `WST_MSGTYPE_CONNECT_SUCCESS` 回调中调用. 响应正文为空时也会收到这个事件. 需要留存的值必须在回调返回前复制到业务层缓冲区.
-- 按名称读取首个同名字段, 支持内置头和私有头. 名称不区分大小写, 包括可选的尾随冒号在内最多 127 字节. v4.3.3 的私有头接口不支持 HTTP/2 子流, 因此 HTTP 客户端指定 HTTP/1.1.
-- 传 `NULL, 0` 查询值的字节数. 复制时 `capacity` 须包含结尾的 NUL. 成功返回不含 NUL 的长度, 空值返回 0. 头域缺失, 参数无效, 时机错误或空间不足时返回 `WST_FAILED`, 不截断. 提供了可写空间时失败会将首字节清零.
+- HTTP(S) 的 `WST_MSGTYPE_HTTP_RESPONSE_HEADER` 通过现有 `EventCallback` 投递. 按 `callbackIndex` 找到 `WstClient`, 从 `client->httpResponseHeader` 取得当前字段. 即使响应正文为空也会逐项上报已解析的响应头.
+- 支持内置头和私有头, 同名字段只上报首值. 使用 `nameLen` 读取小写名称, 长度不含尾随冒号. `valueLen` 是值的字节数, 不含结尾 NUL, 空值为 0. v4.3.3 的私有头接口不支持 HTTP/2 子流, 因此 HTTP 客户端指定 HTTP/1.1.
+- 事件数据只在当前回调内有效, 业务层在回调内复制所需字段, 可在随后的 `CONNECT_SUCCESS` 中使用副本.
 
 #### 业务示例: POST 获取 token 后发起 WebSocket 握手
 
 - 请求可通过 `customHeaders` 添加服务端要求的头域. 例如在 `WRITEABLE` 回调中将 `httpContentType` 设为 `application/json`, 写入已序列化的 JSON 正文并设置字节数, 不计结尾的 NUL.
-- 以下示例由业务层指定预期状态码和两个头域名. 在 HTTP 的 `CONNECT_SUCCESS` 内调用, `ws` 是另一个尚未连接的客户端. `token` 由业务会话持有, 为 10240 字节的值准备至少 10241 字节空间. 仅在函数成功后对目标服务调用 `WstConnect(ws)`.
+- 以下示例由业务层指定预期状态码和两个头域名. 每次发起 HTTP 请求前将业务会话持有的 `tokenLen` 清零, 为 `token` 准备至少 10241 字节. 在响应头事件中调用 `save_ws_token()`, 在 HTTP 的 `CONNECT_SUCCESS` 中调用 `prepare_ws_header()`. `ws` 是另一个尚未连接的客户端, 在准备成功后调用 `WstConnect(ws)`.
 
 ```c
-static int prepare_ws_header(WstClient *http, WstClient *ws, char *token, int capacity)
+static void save_ws_token(const WstClient *http, char *token, int capacity, int *tokenLen)
+{
+    static const char field[] = "x-subject-token";
+    const WstHttpResponseHeader *header = http->httpResponseHeader;
+    if (http->httpStatusCode == 201 && header->nameLen == sizeof(field) - 1 &&
+        !memcmp(header->name, field, sizeof(field) - 1) && header->valueLen > 0 &&
+        header->valueLen <= WST_MAX_LONG_HEADER_VALUE && header->valueLen < capacity) {
+        memcpy(token, header->value, (size_t) header->valueLen + 1);
+        *tokenLen = header->valueLen;
+    }
+}
+
+static int prepare_ws_header(const WstClient *http, WstClient *ws, const char *token, int tokenLen)
 {
     ws->longHeader = (WstLongHttpHeader) {0}; // 获取失败时不能沿用旧的鉴权头.
-    if (http->httpStatusCode != 201 || !token) return WST_FAILED;
-    int len = WstGetHttpResponseHeader(http, "X-Subject-Token", token, capacity);
-    if (len <= 0 || len > WST_MAX_LONG_HEADER_VALUE) return WST_FAILED;
-    ws->longHeader = (WstLongHttpHeader) {"X-Auth-Token", token, len};
+    if (http->httpStatusCode != 201 || !tokenLen) {
+        return WST_FAILED;
+    }
+    ws->longHeader = (WstLongHttpHeader) {"X-Auth-Token", token, tokenLen};
     return WST_SUCCESSFUL;
 }
 ```
@@ -209,6 +217,7 @@ conn_info.ssl_connection = LCCSCF_USE_SSL;
 | `WST_MSGTYPE_RECEIVED` | 收到数据; 文本会重组为完整消息后回调, 二进制按 lws 每次 RECEIVE 逐块回调且不提供消息边界, 见 issue_list P1-09 |
 | `WST_MSGTYPE_WRITEABLE` | 可以发送; 向 `sendBuf` 填写数据并设置 `*sendBufLen`, 不发送则置 0 |
 | `WST_MSGTYPE_DISCONNECTED` | WebSocket 已断开, 或本次 HTTP 请求已终结 |
+| `WST_MSGTYPE_HTTP_RESPONSE_HEADER` | 收到一项 HTTP(S) 响应头, 当前字段在 `httpResponseHeader` |
 
 ### 回调返回值约定
 
@@ -216,6 +225,7 @@ conn_info.ssl_connection = LCCSCF_USE_SSL;
 - `EventCallback` 返回负数(如 `-1`): 协议回调统一转换为 `-1`, 请求 lws 关闭连接.
 - `EventCallback` 返回正数: 协议回调统一转换为 `0`, 不视为关闭请求.
 - `WST_MSGTYPE_CONNECT_SUCCESS`: 返回负数会被 lws 视为拒绝建链, 后续上报 `WST_MSGTYPE_CONNECT_ERROR`, 不会上报 `WST_MSGTYPE_DISCONNECTED`.
+- `WST_MSGTYPE_HTTP_RESPONSE_HEADER` 返回负数时停止上报并结束请求, 随后上报 `WST_MSGTYPE_CONNECT_ERROR`.
 - `WST_MSGTYPE_RECEIVED`: 返回负数会在本次回调后关闭连接, 后续上报 `WST_MSGTYPE_DISCONNECTED`.
 - `WST_MSGTYPE_WRITEABLE`: 返回负数会跳过本次发送并关闭连接; 返回正数按 `0` 处理, 本次发送照常进行.
 - `WST_MSGTYPE_CONNECT_ERROR` 和 `WST_MSGTYPE_DISCONNECTED`: 属于终结事件, 连接已失败或已进入关闭流程; 返回值不会阻止关闭, 也不会再次触发关闭或重复终结事件.
@@ -227,7 +237,7 @@ conn_info.ssl_connection = LCCSCF_USE_SSL;
 - 仅在 `WRITEABLE` 回调中使用发送字段. 写入前确认长度不超过 `maxSendBufLen`, 将数据写入 `sendBuf`, 设置 `*sendBufLen`. WebSocket 另需设置 `bufDataType`. 无数据时将 `*sendBufLen` 置 0. 不要替换, 释放或留存这两个指针.
 - 仅在 `RECEIVED` 和 `CONNECT_ERROR` 回调中读取 `recvBuf`. 先检查指针和 `recvBufLen`, 按字节数读取, 不依赖 NUL 结尾. 需要保留数据或错误原因时, 在回调返回前复制. 返回后即使指针非空也不可继续读取. 只有 `RECEIVED` 提供接收数据类型, `CONNECT_ERROR` 不设置 `bufDataType`.
 - 终结回调前清空当前连接的 `wsi` 和发送指针. `DISCONNECTED` 同时清空接收指针. `CONNECT_ERROR` 的接收指针仅在回调内有效. 终结回调内可以释放或复用该 `WstClient`.
-- 非终结事件 `CONNECT_SUCCESS`, `RECEIVED`, `WRITEABLE` 回调期间, `WstClient` 必须保持有效, 不可释放或复用, 直到收到终结事件.
+- 非终结事件 `CONNECT_SUCCESS`, `RECEIVED`, `WRITEABLE`, `HTTP_RESPONSE_HEADER` 回调期间, `WstClient` 必须保持有效, 不可释放或复用, 直到收到终结事件.
 - 主动调用 `WstDisconnect()` 后, `wsi` 在终结事件前保持非空. 期间 `WstClient` 也必须保持有效, 不可提前释放或复用.
 - 终结事件回调期间调用 `WstSend()` / `WstDisconnect()` 会因 `wsi` 为空返回 `WST_INPUT_NULL`.
 - 会话归属唯一来源是 `WstConnect` 作为 opaque 传入 lws 的 `WstClient`. 回调中通过 `lws_get_opaque_user_data()` 取回, 终结事件前解除绑定, 忽略已解绑连接的重复通知.
@@ -324,7 +334,7 @@ cmake --build . --target ws-client-tools-dt
 - 事件循环覆盖初始化后的轮询返回值和同一轮内重复提交可写请求.
 - HTTP 和 HTTPS 覆盖 GET 多次读取, POST 二进制回显, 自定义头和终结事件去重. HTTP 还覆盖 JSON 正文, 类型优先级, 非法类型, 空 POST, 长度超限, 不可达端口, 响应头前断开和接收回调中止.
 - HTTP 和 HTTPS 心跳由服务端分别统计 TCP 建连数和请求数, 检查默认独立建连, 连续三次 GET 复用一条 TCP 连接, 超时后新建连接, 以及实际收到的 `Host`.
-- HTTP 和 HTTPS 的 POST 返回 201 和空正文, 复制 10240 字节私有响应头, 改名后分别发起 WS 和 WSS 握手, 服务端按字节核对. 另检查内置响应头, 缺失头域, 缓冲区不足, 回调外读取, HTTP GET 携带长头域和 403 状态码.
+- HTTP 和 HTTPS 的 POST 返回 201 和空正文, 在响应头事件中复制 10240 字节私有头, 改名后分别发起 WS 和 WSS 握手, 服务端按字节核对. 另检查标准头, 空值, 同名首值, 回调顺序, 403 响应和业务中止响应头上报.
 - 生命周期: 建链, 不可达端口的 CONNECT_ERROR, 非法 URI, 主动断开, 服务端发起断开
 - 数据收发: 文本, 二进制, 最大载荷, 空写(不填数据不报错), 子路径 + 查询串
 - 发送长度收敛: 负数置 0, 超限截断到 `MAX_PAYLOAD_SIZE`

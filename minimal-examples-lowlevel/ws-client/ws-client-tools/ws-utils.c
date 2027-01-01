@@ -1,5 +1,6 @@
 #include <limits.h>
 #include <stdio.h>
+#include <stdlib.h>
 #include <string.h>
 
 #include <libwebsockets.h>
@@ -21,7 +22,6 @@ typedef struct {
     unsigned char buf[LWS_PRE + MAX_PAYLOAD_SIZE]; // POST 发完后复用为响应读取缓冲区.
     int bodyLen;
     int established;
-    int headersAvailable; // 响应头只在同步通知 CONNECT_SUCCESS 时借给业务层.
 } HttpSessionData;
 
 static EventCallback g_eventCallback = NULL; // 自定义回调函数, 初始化设置
@@ -381,6 +381,103 @@ static int http_prepare_request(struct lws *wsi, WstClient *client, HttpSessionD
     return WST_SUCCESSFUL;
 }
 
+static int http_report_header(WstClient *client, const char *name, int nameLen, const char *value, int valueLen)
+{
+    // lws 的名称含冒号, 事件只交付字段名. 回调返回后缓冲区可用于下一项.
+    const WstHttpResponseHeader header = {name, nameLen - 1, value, valueLen};
+    client->httpResponseHeader = &header;
+    int ret = g_eventCallback(client->callbackIndex, WST_MSGTYPE_HTTP_RESPONSE_HEADER);
+    client->httpResponseHeader = NULL;
+    return ret < 0 ? WST_FAILED : WST_SUCCESSFUL;
+}
+
+#if defined(LWS_WITH_CUSTOM_HEADERS)
+typedef struct {
+    const char *name;
+    int len;
+} HttpHeaderName;
+
+typedef struct {
+    struct lws *wsi;
+    WstClient *client;
+    char *value;
+    HttpHeaderName *seen;
+    size_t count;
+    size_t capacity;
+    int result;
+} HttpCustomHeaderReport;
+
+static void http_report_custom_header(const char *name, int nameLen, void *opaque)
+{
+    HttpCustomHeaderReport *report = opaque;
+    if (report->result < 0 || nameLen < 2 || name[nameLen - 1] != ':') {
+        return;
+    }
+
+    // lws 遍历私有头时可能重复给出同一个名称, 但按名复制总是返回首值.
+    for (size_t i = 0; i < report->count; i++) {
+        if (report->seen[i].len == nameLen && !memcmp(report->seen[i].name, name, (size_t) nameLen)) {
+            return;
+        }
+    }
+    int len = lws_hdr_custom_copy(report->wsi, report->value, WST_HTTP_HEADER_BUFFER_SIZE + 1, name, nameLen);
+    if (len < 0) {
+        report->result = WST_FAILED;
+        return;
+    }
+    if (report->count == report->capacity) {
+        size_t capacity = report->capacity ? report->capacity * 2 : 8;
+        HttpHeaderName *seen = realloc(report->seen, capacity * sizeof(*seen));
+        if (!seen) {
+            report->result = WST_FAILED;
+            return;
+        }
+        report->seen = seen;
+        report->capacity = capacity;
+    }
+    report->seen[report->count++] = (HttpHeaderName) {name, nameLen};
+    report->result = http_report_header(report->client, name, nameLen, report->value, len);
+}
+#endif
+
+static int http_report_response_headers(struct lws *wsi, WstClient *client)
+{
+    // 响应头可以比正文块大, 整个响应共用一块与解析缓冲区等大的临时空间.
+    char *value = malloc(WST_HTTP_HEADER_BUFFER_SIZE + 1);
+    if (!value) {
+        return WST_FAILED;
+    }
+    int ret = WST_SUCCESSFUL;
+    for (int i = 0; i < WSI_TOKEN_COUNT && ret == WST_SUCCESSFUL; i++) {
+        enum lws_token_indexes token = (enum lws_token_indexes) i;
+        const char *name = (const char *) lws_token_to_string(token);
+        size_t nameLen = name ? strlen(name) : 0;
+        // 请求行, 状态行和 lws 的内部 token 不使用实际头域的尾随冒号.
+        if (nameLen < 2 || name[nameLen - 1] != ':') {
+            continue;
+        }
+        int len = lws_hdr_copy_fragment(wsi, value, WST_HTTP_HEADER_BUFFER_SIZE + 1, token, 0);
+        if (len >= 0) {
+            ret = http_report_header(client, name, (int) nameLen, value, len);
+        } else if (len == -2) {
+            ret = WST_FAILED; // 响应头无法放入缓冲区时中止请求, 避免交付截断数据.
+        }
+    }
+#if defined(LWS_WITH_CUSTOM_HEADERS)
+    if (ret == WST_SUCCESSFUL) {
+        HttpCustomHeaderReport report = {.wsi = wsi, .client = client, .value = value};
+        if (lws_hdr_custom_name_foreach(wsi, http_report_custom_header, &report)) {
+            ret = WST_FAILED;
+        } else {
+            ret = report.result;
+        }
+        free(report.seen);
+    }
+#endif
+    free(value);
+    return ret;
+}
+
 static int HttpCallback(struct lws *wsi, enum lws_callback_reasons reason, void *user, void *in, size_t len);
 static int WstCallback(struct lws *wsi, enum lws_callback_reasons reason, void *user, void *in, size_t len);
 
@@ -429,12 +526,15 @@ static int HttpCallback(struct lws *wsi, enum lws_callback_reasons reason, void 
                 ws_client_callback_connect_error(wsi, client, (void *) message, strlen(message));
                 return WST_FAILED;
             }
-            data->established = 1;
             client->httpStatusCode = lws_http_client_http_response(wsi);
             lwsl_wsi_user(wsi, "idx %u HTTP status %u", client->callbackIndex, client->httpStatusCode);
-            data->headersAvailable = 1;
+            if (http_report_response_headers(wsi, client) < 0) {
+                const char *message = "HTTP response header reporting failed or cancelled";
+                ws_client_callback_connect_error(wsi, client, (void *) message, strlen(message));
+                return WST_FAILED;
+            }
+            data->established = 1;
             ret = ws_client_callback_established(wsi, client);
-            data->headersAvailable = 0;
             break;
         case LWS_CALLBACK_RECEIVE_CLIENT_HTTP: {
             // 此事件只提示可读. lws 去除分块编码后同步投递 READ, 期间可能已完成请求并释放 client.
@@ -615,6 +715,7 @@ int WstConnect(WstClient *wstClient)
     }
 
     wstClient->httpStatusCode = 0;
+    wstClient->httpResponseHeader = NULL;
     lwsl_cx_user(g_context, "idx %u connect to server %s with certPath %s", wstClient->callbackIndex,
         wstClient->serverUri, wstClient->certPath);
 
@@ -694,76 +795,6 @@ int WstConnect(WstClient *wstClient)
     wstClient->wsi = wsi;
 
     return WST_SUCCESSFUL;
-}
-
-int WstGetHttpResponseHeader(WstClient *client, const char *name, char *value, int capacity)
-{
-    if (value && capacity > 0) {
-        value[0] = '\0';
-    }
-    if (!client || !client->wsi || !name || (value ? capacity <= 0 : capacity != 0)) {
-        return WST_FAILED;
-    }
-
-    struct lws *wsi = client->wsi;
-    const struct lws_protocols *protocol = lws_get_protocol(wsi);
-    if (!protocol || protocol->callback != HttpCallback || lws_get_opaque_user_data(wsi) != client) {
-        return WST_FAILED;
-    }
-    HttpSessionData *data = lws_wsi_user(wsi);
-    if (!data || !data->headersAvailable) {
-        return WST_FAILED;
-    }
-
-    // v4.3.3 对私有头按字节匹配, 解析器保存的是小写名称和结尾的冒号.
-    char key[WS_GENERAL_LEN_128 + 1];
-    int n = header_name_length(name);
-    if (n < 0) {
-        return WST_FAILED;
-    }
-    for (int i = 0; i < n; i++) {
-        char c = name[i];
-        key[i] = c >= 'A' && c <= 'Z' ? (char) (c - 'A' + 'a') : c;
-    }
-    key[n++] = ':';
-    key[n] = '\0';
-
-    // lws 已识别的头域存放在 token 表中, 无法通过 custom 接口读取.
-    for (int i = 0; i < WSI_TOKEN_COUNT; i++) {
-        enum lws_token_indexes token = (enum lws_token_indexes) i;
-        const unsigned char *known = lws_token_to_string(token);
-        if (!known || strcmp((const char *) known, key)) {
-            continue;
-        }
-        int len = lws_hdr_fragment_length(wsi, token, 0);
-        if (!len) {
-            char empty[1];
-            return lws_hdr_copy_fragment(wsi, empty, sizeof(empty), token, 0) == 0 ? 0 : WST_FAILED;
-        }
-        if (!value) {
-            return len;
-        }
-        if (capacity <= len) {
-            return WST_FAILED;
-        }
-        return lws_hdr_copy_fragment(wsi, value, capacity, token, 0) == len ? len : WST_FAILED;
-    }
-
-#if defined(LWS_WITH_CUSTOM_HEADERS)
-    int len = lws_hdr_custom_length(wsi, key, n);
-    if (len < 0) {
-        return WST_FAILED;
-    }
-    if (!value) {
-        return len;
-    }
-    if (capacity <= len) {
-        return WST_FAILED;
-    }
-    return lws_hdr_custom_copy(wsi, value, capacity, key, n) == len ? len : WST_FAILED;
-#else
-    return WST_FAILED;
-#endif
 }
 
 int WstPoll(void)

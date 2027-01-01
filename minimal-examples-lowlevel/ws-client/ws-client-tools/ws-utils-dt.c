@@ -113,8 +113,11 @@ static int reply_without_body(struct lws *wsi, struct srv_session *pss, unsigned
     if (lws_add_http_common_headers(wsi, status, "application/json", 0, &p, end)) {
         return -1;
     }
-    if (status == 201 && lws_add_http_header_by_name(wsi, (const unsigned char *) "X-Reply-Id:",
-        (const unsigned char *) g_reply_value, WST_MAX_LONG_HEADER_VALUE, &p, end)) {
+    if (status == 201 && (lws_add_http_header_by_name(wsi, (const unsigned char *) "X-Reply-Id:",
+        (const unsigned char *) g_reply_value, WST_MAX_LONG_HEADER_VALUE, &p, end) ||
+        lws_add_http_header_by_name(wsi, (const unsigned char *) "x-reply-id:",
+            (const unsigned char *) "duplicate", sizeof("duplicate") - 1, &p, end) ||
+        lws_add_http_header_by_name(wsi, (const unsigned char *) "X-Empty:", (const unsigned char *) "", 0, &p, end))) {
         return -1;
     }
     if (lws_finalize_write_http_header(wsi, start, &p, end)) {
@@ -431,14 +434,18 @@ typedef struct ClientCtx {
     int recv_count;
     int recv_bytes;
     unsigned int http_status;
-    int header_checks_ok;
-    int header_read_after_success;
+    int response_header_count;
+    int response_headers_at_connect;
+    int response_header_invalid;
+    int response_reply_count;
+    int response_empty_count;
+    char response_content_type[32];
     int writeable_count;
     int disconnect_count;
     int disconnect_state_bad;   /* DISCONNECTED 回调时运行时状态未清空 */
 
     /* 各事件业务回调返回值, 默认 0 表示继续; 负数表示请求断开 */
-    int event_ret[WST_MSGTYPE_DISCONNECTED + 1];
+    int event_ret[WST_MSGTYPE_HTTP_RESPONSE_HEADER + 1];
 
     /* 待发送 */
     int pending_send;       /* 1 表示 WRITEABLE 时取 send_buf */
@@ -464,24 +471,40 @@ static int evt_callback(unsigned short idx, int msgType)
     }
     ClientCtx *c = &g_clientCtx[idx];
     WstClient *w = &g_clients[idx];
+    if (msgType != WST_MSGTYPE_HTTP_RESPONSE_HEADER && w->httpResponseHeader) {
+        c->response_header_invalid++;
+    }
 
     switch (msgType) {
         case WST_MSGTYPE_CONNECT_SUCCESS:
             c->conn_success++;
             c->http_status = w->httpStatusCode;
-            if (w->httpStatusCode == 201) {
-                char type[32], small[8] = "old";
-                int length = WstGetHttpResponseHeader(w, "X-Reply-ID", NULL, 0);
-                c->header_checks_ok = length == WST_MAX_LONG_HEADER_VALUE &&
-                    WstGetHttpResponseHeader(w, "missing", NULL, 0) == WST_FAILED &&
-                    WstGetHttpResponseHeader(w, "bad name", NULL, 0) == WST_FAILED &&
-                    WstGetHttpResponseHeader(w, "x-reply-id:", small, sizeof(small)) == WST_FAILED && !small[0] &&
-                    WstGetHttpResponseHeader(w, "Content-Type", type, sizeof(type)) > 0 &&
-                    !strcmp(type, "application/json") &&
-                    WstGetHttpResponseHeader(w, "X-REPLY-ID", g_copied_value, length) == WST_FAILED &&
-                    WstGetHttpResponseHeader(w, "x-reply-id:", g_copied_value, sizeof(g_copied_value)) == length;
+            c->response_headers_at_connect = c->response_header_count;
+            break;
+        case WST_MSGTYPE_HTTP_RESPONSE_HEADER: {
+            const WstHttpResponseHeader *header = w->httpResponseHeader;
+            c->response_header_count++;
+            if (!w->httpStatusCode || !header || !header->name || header->nameLen <= 0 || !header->value ||
+                header->valueLen < 0 || header->value[header->valueLen] != '\0') {
+                c->response_header_invalid++;
+                break;
+            }
+            if (header->nameLen == sizeof("content-type") - 1 &&
+                !memcmp(header->name, "content-type", sizeof("content-type") - 1) &&
+                header->valueLen < (int) sizeof(c->response_content_type)) {
+                memcpy(c->response_content_type, header->value, (size_t) header->valueLen + 1);
+            } else if (header->nameLen == sizeof("x-reply-id") - 1 &&
+                !memcmp(header->name, "x-reply-id", sizeof("x-reply-id") - 1)) {
+                c->response_reply_count++;
+                if (w->httpStatusCode == 201 && header->valueLen == WST_MAX_LONG_HEADER_VALUE) {
+                    memcpy(g_copied_value, header->value, sizeof(g_copied_value));
+                }
+            } else if (header->nameLen == sizeof("x-empty") - 1 &&
+                !memcmp(header->name, "x-empty", sizeof("x-empty") - 1) && !header->valueLen) {
+                c->response_empty_count++;
             }
             break;
+        }
         case WST_MSGTYPE_CONNECT_ERROR:
             c->conn_error++;
             if (w->wsi != NULL || w->sendBuf != NULL ||
@@ -490,9 +513,6 @@ static int evt_callback(unsigned short idx, int msgType)
             }
             break;
         case WST_MSGTYPE_RECEIVED:
-            if (w->httpStatusCode && WstGetHttpResponseHeader(w, "content-type", NULL, 0) != WST_FAILED) {
-                c->header_read_after_success++;
-            }
             if (w->recvBuf && w->recvBufLen > 0 &&
                 w->recvBufLen <= (int) sizeof(c->last_recv)) {
                 memcpy(c->last_recv, w->recvBuf, (size_t) w->recvBufLen);
@@ -538,7 +558,7 @@ static int evt_callback(unsigned short idx, int msgType)
             break;
     }
     if (msgType >= WST_MSGTYPE_INIT_SUCCESS &&
-        msgType <= WST_MSGTYPE_DISCONNECTED) {
+        msgType <= WST_MSGTYPE_HTTP_RESPONSE_HEADER) {
         return c->event_ret[msgType];
     }
     return 0;
@@ -952,7 +972,9 @@ static void test_http_method(const char *scheme, int port, int idx, WstHttpMetho
     EXPECT("HTTP 只通知一次成功和断开", ctx->conn_success == 1 && !ctx->conn_error &&
         ctx->disconnect_count == 1 && !ctx->disconnect_state_bad && !client->wsi);
     EXPECT("HTTP 按字节交付响应", ctx->last_recv_type == LWS_WRITE_BINARY);
-    EXPECT("仅在 HTTP 建立回调中读取响应头", ctx->http_status == 200 && !ctx->header_read_after_success);
+    EXPECT("HTTP 响应头在连接成功和正文之前上报", ctx->http_status == 200 && !ctx->response_header_invalid &&
+        ctx->response_header_count == ctx->response_headers_at_connect &&
+        !strcmp(ctx->response_content_type, "application/octet-stream"));
     if (method == WST_HTTP_GET) {
         EXPECT("GET 不请求正文", !ctx->writeable_count && !g_http_length[0]);
         EXPECT("GET 多次读取", ctx->recv_count >= 2 && ctx->recv_bytes == MAX_PAYLOAD_SIZE + 1);
@@ -1024,10 +1046,13 @@ static void test_header_handoff(int tls)
     int done = WstConnect(client) == WST_SUCCESSFUL && wait_until(&ctx->disconnect_count, 1, 3000);
     EXPECT("POST 空响应正文仍可取得 201", done && ctx->http_status == 201 && client->httpStatusCode == 201 &&
         !ctx->recv_count && !ctx->conn_error);
-    EXPECT("响应头长度查询和完整复制", ctx->header_checks_ok && !memcmp(g_copied_value, g_reply_value,
-        sizeof(g_reply_value)));
-    EXPECT("终结后响应头失效", WstGetHttpResponseHeader(client, "X-Reply-Id", NULL, 0) == WST_FAILED);
-    if (!done || client->wsi || !ctx->header_checks_ok) {
+    int copied = !memcmp(g_copied_value, g_reply_value, sizeof(g_reply_value));
+    EXPECT("业务层完整保存长响应头, 同名头只上报首值", ctx->response_reply_count == 1 && copied);
+    EXPECT("空正文响应上报标准头和空值私有头", ctx->response_empty_count == 1 &&
+        !strcmp(ctx->response_content_type, "application/json"));
+    EXPECT("响应头在连接成功前上报, 回调外指针为空", !ctx->response_header_invalid &&
+        ctx->response_header_count == ctx->response_headers_at_connect && !client->httpResponseHeader);
+    if (!done || client->wsi || !copied) {
         return;
     }
 
@@ -1035,9 +1060,12 @@ static void test_header_handoff(int tls)
     snprintf(client->serverUri, sizeof(client->serverUri), "%s://127.0.0.1:%d/", tls ? "wss" : "ws", port);
     client->longHeader = (WstLongHttpHeader) {"X-Request-Id", g_copied_value, WST_MAX_LONG_HEADER_VALUE};
     int before = g_long_header_seen;
+    int responseHeaders = ctx->response_header_count;
     int connected = WstConnect(client) == WST_SUCCESSFUL && wait_until(&ctx->conn_success, 2, 3000);
     EXPECT("WebSocket 握手完整携带长头域", connected && g_long_header_seen == before + 1 && !client->httpStatusCode);
     if (connected) {
+        EXPECT("WebSocket 握手不产生 HTTP 响应头事件", ctx->response_header_count == responseHeaders &&
+            !ctx->response_header_invalid && !client->httpResponseHeader);
         WstDisconnect(client);
         EXPECT("长头域连接正常关闭", wait_until(&ctx->disconnect_count, 2, 3000));
     }
@@ -1058,6 +1086,17 @@ static void test_http_denied(void)
     EXPECT("HTTP GET 完整携带长头域", done && g_long_header_seen == before + 1);
     EXPECT("HTTP 403 保留状态码", done && ctx->http_status == HTTP_STATUS_FORBIDDEN && !ctx->conn_error &&
         client->httpStatusCode == HTTP_STATUS_FORBIDDEN);
+    EXPECT("HTTP 403 仍上报响应头", ctx->response_header_count == ctx->response_headers_at_connect &&
+        !ctx->response_header_invalid && !strcmp(ctx->response_content_type, "application/json"));
+
+    reset_client(idx, uri, URI_TYPE_IPV4);
+    client->httpMethod = WST_HTTP_GET;
+    ctx->event_ret[WST_MSGTYPE_HTTP_RESPONSE_HEADER] = -1;
+    done = WstConnect(client) == WST_SUCCESSFUL && wait_until(&ctx->conn_error, 1, 3000);
+    poll_for(20);
+    EXPECT("响应头回调返回负数时结束请求", done && ctx->response_header_count == 1 && !ctx->conn_success &&
+        !ctx->recv_count && !ctx->disconnect_count && !ctx->response_header_invalid && !client->httpResponseHeader &&
+        !client->wsi);
 }
 
 static void test_http_json(void)
