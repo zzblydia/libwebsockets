@@ -1,6 +1,6 @@
 # ws-client-tools
 
-基于 libwebsockets v4.3.3 适配的 WebSocket 客户端工具库(当前随主仓库 5.x 构建), 提供简洁的回调驱动接口.
+基于 libwebsockets v4.3.3 适配的 WebSocket 和 HTTP 客户端工具库(当前随主仓库 5.x 构建), 提供回调驱动接口.
 
 用于业务层通过本接口完成 TTS/ASR/推送媒体流/接收媒体流等业务.
 
@@ -45,19 +45,37 @@ int WstConnect(WstClient *client);
 - 调用方应确保 `serverUri` 和 `certPath` 都在各自的 256 字节数组内以 NUL 结尾. 使用 `snprintf` 时检查返回值.
 - 使用小写 `ws://`, `wss://`, `http://`, `https://` 和合法的十进制端口. 明文默认端口为 80, TLS 默认端口为 443. 端口范围为 1..65535. 省略路径时使用 /, 例如 `ws://localhost?x=1` 的请求目标为 `/?x=1`. IPv6 字面量必须加方括号. 主机最多 127 字节. 路径和查询串中的非 ASCII 字符应使用百分号编码.
 - `serverUriType` 按 URI 填写 `URI_TYPE_IPV4`, `URI_TYPE_IPV6` 或 `URI_TYPE_DOMAIN`. 接口检查该字段的范围, 实际地址类型由 URI 确定.
-- `ws` 和 `wss` 发起 WebSocket 握手. `http` 和 `https` 根据 `WstClient.httpMethod` 发起普通 HTTP 请求. 清零初始化默认为 `WST_HTTP_POST`, GET 设置为 `WST_HTTP_GET`. 当前仅选择请求方法, 业务请求体的传递接口和 HTTP 响应事件尚未提供.
+- `ws` 和 `wss` 发起 WebSocket 握手. `http` 和 `https` 每次发起一个 HTTP 请求. `WstClient.httpMethod` 清零初始化默认为 `WST_HTTP_POST`, GET 设置为 `WST_HTTP_GET`. 请求期间保持方法不变.
 - 连接为异步: 成功上报 `WST_MSGTYPE_CONNECT_SUCCESS`, 失败上报 `WST_MSGTYPE_CONNECT_ERROR`(之后不会再收到 `WST_MSGTYPE_DISCONNECTED`).
 - 同一个 `WstClient` 只能发起一路连接. 建链中, 已连接或异步关闭中再次调用返回 `WST_ALREADY_CONNECTED`. 终结事件后可重连.
 - 明文使用默认 vhost. TLS 按完整 `serverUri` 查找或创建 vhost. TLS 域名连接使用禁用 IPv6 的 vhost. TLS 默认关闭服务器证书与主机名校验, 见 issue_list P1-02/P1-04.
 - 当前仅支持单向证书: `certPath` 只映射 `client_ssl_cert_filepath`, 未配置客户端私钥与 CA, 无法完成双向认证(mTLS), 见 issue_list P1-03.
-- 仅在收到 `CONNECT_SUCCESS` 后发送. 主动断开后到收到 `DISCONNECTED` 前不要调用 `WstSend()` 或 `WstDisconnect()`. 此时 `wsi` 仍可能非空.
+- WebSocket 仅在收到 `CONNECT_SUCCESS` 后发送. 主动断开后到终结回调前不要调用 `WstSend()` 或 `WstDisconnect()`. 此时 `wsi` 仍可能非空.
+
+### HTTP 和 HTTPS 请求
+
+1. 在调用 `WstConnect()` 前准备好 POST 正文. 生成请求头时会自动触发一次 `WST_MSGTYPE_WRITEABLE`. 将正文写入 `sendBuf`, 设置 `*sendBufLen` 为 0 到 `maxSendBufLen` 之间的字节数. 0 表示空 POST, 长度非法或回调返回负数时中止请求并上报 `CONNECT_ERROR`. GET 跳过这个事件.
+2. POST 可在 `WRITEABLE` 回调中同时填写 `httpContentType` 和正文. `httpContentType` 只填 MIME 类型值, 最多 255 字节, 以 NUL 结尾. 该字段在复用客户端时保留, 不再使用时将首字节置 0. 库先按实际正文长度写入 `Content-Length`, 再写入 `Content-Type` 和其他自定义头. `httpContentType` 为空或写入失败时, 可沿用 `customHeaders` 中的 `Content-Type`. 只发送第一个成功写入的类型. HTTP 发送忽略 `bufDataType`, 跳过自定义的 `Content-Length` 和 `Transfer-Encoding`, 不自动跟随重定向.
+3. 收到响应头时触发 `CONNECT_SUCCESS`. 在这次回调内用 `lws_http_client_http_response(client->wsi)` 读取状态码. 该事件表示已收到响应头, 业务层自行判断状态码是否符合预期.
+4. 响应正文通过零次或多次 `RECEIVED` 逐块交付, `bufDataType` 为 `LWS_WRITE_BINARY`. 每次只读取 `recvBufLen` 字节, 文本或 JSON 需要自行拼接.
+5. 响应完成或收到响应头后连接关闭时上报一次 `DISCONNECTED`. 该事件本身无法保证正文完整. 连接失败或响应头到达前断开时上报 `CONNECT_ERROR`. 两种终结事件均可释放或复用客户端.
+
+#### POST 获取 token (后续业务场景)
+
+- 请求可通过 `customHeaders` 添加服务端要求的头域. 例如在 `WRITEABLE` 回调中将 `httpContentType` 设为 `application/json`, 写入已序列化的 JSON 正文并设置字节数, 不计结尾的 NUL.
+- 服务端可能通过私有响应头返回 token, 即使响应正文为空也需要检查响应头. 后续实现应在 `CONNECT_SUCCESS` 回调内检查 HTTP 状态码, 再用 `lws_hdr_custom_length()` 和 `lws_hdr_custom_copy()` 读取并复制 token. 避免将 token 写入日志.
+- token 值最长可能达到 10240 字节. 按字符串保存时还需 1 字节存放结尾的 NUL, 目标缓冲区至少需要 10241 字节. 接入前还需确认启用 `LWS_WITH_CUSTOM_HEADERS`, 并为 `max_http_header_data` 预留容纳 token 和其余响应头的空间. 仅设置 `MAX_PAYLOAD_SIZE` 无法保证完整接收该头域.
+
+#### GET 向 WebSocket 服务端发送心跳 (后续业务场景)
+
+心跳计划通过 HTTP GET 请求发送, 后续可能复用同一条 HTTP 连接发送多次心跳. 当前每次 `WstConnect()` 只发起一次请求, 响应完成时就会通知 `DISCONNECTED`. 实现连接复用时需区分单次请求完成 (`LWS_CALLBACK_COMPLETED_CLIENT_HTTP`) 和底层连接关闭 (`LWS_CALLBACK_CLOSED_CLIENT_HTTP`), 避免每次心跳完成后清理仍要复用的连接状态.
 
 ### 自定义握手头
 
 - `LWS_CALLBACK_CLIENT_APPEND_HANDSHAKE_HEADER` 处理时读取 `customHeaders` 的当前值. `WstConnect()` 时可留空, 在握手处理读取前填入. 填写和读取须在同一事件循环线程串行进行.
 - 按数组顺序添加头域, 遇到空名称停止, 可用满 8 项.
 - 名称必须是 HTTP token, 允许一个尾随冒号, 如 `X-Test` 或 `X-Test:`. 包括可选冒号在内最多 127 字节. 值可为空, 最多 255 字节, 禁止 C0 控制字符(含 CR, LF, TAB)和 DEL. 名称和值都必须在各自数组内以 NUL 结尾.
-- 握手时逐项校验. 校验失败会记录头域索引, 跳过该项并继续握手. 通过校验的头域如果被 lws 写入接口拒绝, 则中止握手并上报一次 `WST_MSGTYPE_CONNECT_ERROR`. 回调期间可通过 `recvBuf` 和 `recvBufLen` 读取原因 `custom header append failed`.
+- HTTP 和 WebSocket 逐项校验并写入自定义头. 校验或写入失败时记录告警, 跳过当前项并继续处理后续头域, 不主动上报 `CONNECT_ERROR`. 即使鉴权头被跳过, 请求仍会发送. POST 自动生成的 `Content-Length` 是必需字段, 写入失败时中止请求.
 
 ### 事件驱动
 
@@ -69,7 +87,7 @@ int WstPoll(void);
 - 非阻塞: 内部为 `lws_service(context, -1)`, 无事件立即返回; 调用者需自行控制休眠节奏, 避免紧凑循环占满 CPU.
 - 所有 API 与 `WstPoll()` 必须在同一线程调用.
 
-### 发送数据
+### WebSocket 发送数据
 
 ```c
 int WstSend(WstClient *wstClient);
@@ -79,7 +97,7 @@ int WstSend(WstClient *wstClient);
 - `sendBuf`/`sendBufLen`/`maxSendBufLen` 仅在该次 `WRITEABLE` 回调期间有效.
 - 长度约束: 负数长度按 0 处理(不发送); 超过 `MAX_PAYLOAD_SIZE` 截断并告警.
 - 发送长度为正时, 仅允许 `LWS_WRITE_TEXT` 和 `LWS_WRITE_BINARY`, 不能附加分片标志. 其他值会在可写回调中记录错误并丢弃本次数据, 连接保持可用. `WstSend()` 的同步返回值无法反映此错误.
-- 客户端指针或 `wsi` 为空时返回 `WST_INPUT_NULL`. 若 `lws_callback_on_writable()` 返回 0 或负值, 则返回 `WST_FAILED`.
+- 客户端指针或 `wsi` 为空时返回 `WST_INPUT_NULL`. HTTP 请求或 `lws_callback_on_writable()` 返回 0 或负值时返回 `WST_FAILED`.
 - `WST_SUCCESSFUL` 仅表示 lws 接受了调度请求, 不保证数据已写入或送达. 多次请求可能合并为一次 `WRITEABLE`, 业务层自行管理待发送队列.
 
 ### 断开连接
@@ -88,9 +106,9 @@ int WstSend(WstClient *wstClient);
 int WstDisconnect(WstClient *client);
 ```
 
-- 异步断开; 只通知 lws 关闭, lws 会发送默认 1000 的 Close 帧.
-- `wstClient->wsi` 保留到 `WST_MSGTYPE_DISCONNECTED` 或 `WSI_DESTROY` 处理时清空.
-- 必须等到 `WST_MSGTYPE_DISCONNECTED` 后才能重连, 复用或释放 `WstClient`; 关闭期间不要调用 `WstSend()`/`WstDisconnect()`.
+- 异步请求 lws 关闭. WebSocket 使用默认 1000 的 Close 帧, HTTP 请求不发送 WebSocket 帧.
+- `wstClient->wsi` 保留到终结回调前或 `WSI_DESTROY` 处理时清空.
+- 必须等到终结回调才能重连, 复用或释放 `WstClient`. 关闭期间不要调用 `WstSend()` 或 `WstDisconnect()`.
 - 不支持自定义关闭状态码/原因, 也不提供对端关闭状态码/原因, 见 issue_list P1-01.
 - `wsi` 为 NULL(未连接或已断开)时返回 `WST_INPUT_NULL`.
 
@@ -166,15 +184,15 @@ conn_info.ssl_connection = LCCSCF_USE_SSL;
 
 - 首次使用时先用 `WstClient client = {0};` 初始化整个对象, 再填写 `callbackIndex`, `serverUri`, `serverUriType` 和按需使用的 `certPath`, `customHeaders`, `httpMethod`. 发起连接后保持对象地址和 `callbackIndex` 不变.
 - 库维护连接句柄 `wsi` 和本端及对端的地址与端口. 调用方不得改写或释放 `wsi`.
-- 仅在 `WRITEABLE` 回调中使用发送字段. 写入前确认长度不超过 `maxSendBufLen`, 将数据写入 `sendBuf`, 设置 `*sendBufLen` 和 `bufDataType`. 无数据时将 `*sendBufLen` 置 0. 不要替换, 释放或留存这两个指针.
+- 仅在 `WRITEABLE` 回调中使用发送字段. 写入前确认长度不超过 `maxSendBufLen`, 将数据写入 `sendBuf`, 设置 `*sendBufLen`. WebSocket 另需设置 `bufDataType`. 无数据时将 `*sendBufLen` 置 0. 不要替换, 释放或留存这两个指针.
 - 仅在 `RECEIVED` 和 `CONNECT_ERROR` 回调中读取 `recvBuf`. 先检查指针和 `recvBufLen`, 按字节数读取, 不依赖 NUL 结尾. 需要保留数据或错误原因时, 在回调返回前复制. 返回后即使指针非空也不可继续读取. 只有 `RECEIVED` 提供接收数据类型, `CONNECT_ERROR` 不设置 `bufDataType`.
 - 终结回调前清空当前连接的 `wsi` 和发送指针. `DISCONNECTED` 同时清空接收指针. `CONNECT_ERROR` 的接收指针仅在回调内有效. 终结回调内可以释放或复用该 `WstClient`.
 - 非终结事件 `CONNECT_SUCCESS`, `RECEIVED`, `WRITEABLE` 回调期间, `WstClient` 必须保持有效, 不可释放或复用, 直到收到终结事件.
-- 主动调用 `WstDisconnect()` 后, `wsi` 在 `DISCONNECTED` 前保持非空; 期间 `WstClient` 也必须保持有效, 不可提前释放或复用.
+- 主动调用 `WstDisconnect()` 后, `wsi` 在终结事件前保持非空. 期间 `WstClient` 也必须保持有效, 不可提前释放或复用.
 - 终结事件回调期间调用 `WstSend()` / `WstDisconnect()` 会因 `wsi` 为空返回 `WST_INPUT_NULL`.
-- 会话归属唯一来源是 `WstConnect` 作为 opaque 传入 lws 的 `WstClient`, 本库回调中通过 `lws_get_opaque_user_data()` 取回; 终结事件前解除绑定. 自定义头写入失败后, lws 若再投递连接错误, 库会忽略已解绑连接的重复通知.
+- 会话归属唯一来源是 `WstConnect` 作为 opaque 传入 lws 的 `WstClient`. 回调中通过 `lws_get_opaque_user_data()` 取回, 终结事件前解除绑定, 忽略已解绑连接的重复通知.
 
-### 事件顺序(当前实现)
+### WebSocket 事件顺序
 
 - `WstConnect()` 返回成功后, 要么 `CONNECT_SUCCESS`, 要么 `CONNECT_ERROR`; 两者与 `DISCONNECTED` 在连接失败路径上互斥.
 - 建链成功后: `WRITEABLE`/`RECEIVED` 按需触发; 连接断开后最多上报一次 `DISCONNECTED`.
@@ -199,7 +217,7 @@ conn_info.ssl_connection = LCCSCF_USE_SSL;
 
 - `MAX_PAYLOAD_SIZE` = 10240: 即 lws `rx_buffer_size`, 单次 RECEIVE 回调最大投递字节数.
 - `MAX_MESSAGE_SIZE` = 102400: 文本消息重组上限; 超限整条消息被丢弃(仅日志, 无错误事件).
-- 每连接 `SessionData` 固定约 110KB(发送缓冲约 10KB + 文本缓存约 100KB), 见 issue_list P1-13.
+- WebSocket 每连接 `SessionData` 固定约 110KB(发送缓冲约 10KB + 文本缓存约 100KB), 见 issue_list P1-13. HTTP 每请求 `HttpSessionData` 约 10KB, 发送后复用缓冲区读取响应.
 - 连接超时默认 3 秒, 见 issue_list P1-13.
 
 ### 日志说明
@@ -255,6 +273,7 @@ while (WstPoll() >= 0) {
 
 - 参数校验: `WstInit/WstConnect/WstSend/WstDisconnect` 的 NULL/越界场景
 - 事件循环覆盖初始化后的轮询返回值和同一轮内重复提交可写请求.
+- HTTP 和 HTTPS 覆盖 GET 多次读取, POST 二进制回显, 自定义头和终结事件去重. HTTP 还覆盖 JSON 正文, 类型优先级, 非法类型, 空 POST, 长度超限, 不可达端口, 响应头前断开和接收回调中止.
 - 生命周期: 建链, 不可达端口的 CONNECT_ERROR, 非法 URI, 主动断开, 服务端发起断开
 - 数据收发: 文本, 二进制, 最大载荷, 空写(不填数据不报错), 子路径 + 查询串
 - 发送长度收敛: 负数置 0, 超限截断到 `MAX_PAYLOAD_SIZE`
@@ -278,9 +297,7 @@ while (WstPoll() >= 0) {
 2. WstInit返回 lws_context*指针, 以实现多线程, 每个线程都调用WstInit和WstPoll.
 3. g_eventCallback由全局改为WstClient的结构体成员, 因为回调函数可能不一样.
 4. g_contextInfo由全局改为参数传递, 全局的意义可能不大.
-5. 当前ws和http协议的回调函数相同, 实际上回调事件不同, 应该使用不同的回调函数.
-6. 确认connect error和connect close 不可能先后出现
-7. http连接和websocket的连接， 关闭的方式是否相同
+5. 确认connect error和connect close 不可能先后出现
 
 ## issue_list.md模板
 1.问题清单描述

@@ -73,6 +73,9 @@ struct srv_session {
 
 static int g_http_requests;
 static int g_http_method;
+static int g_http_header_seen;
+static char g_http_length[32];
+static char g_http_content_type[WS_GENERAL_LEN_256];
 static int g_srv_total_connect = 0;
 static int g_srv_x_test_seen = 0;
 static int g_srv_x_skip_seen = 0;
@@ -80,6 +83,17 @@ static char g_srv_host[WS_GENERAL_LEN_256];
 static char g_srv_origin[WS_GENERAL_LEN_256];
 static char g_srv_query[WS_GENERAL_LEN_256];
 static int g_srv_total_recv_bytes = 0;
+
+static int http_reply(struct lws *wsi, struct srv_session *pss)
+{
+    unsigned char headers[LWS_PRE + 512], *start = &headers[LWS_PRE], *p = start, *end = headers + sizeof(headers);
+    if (lws_add_http_common_headers(wsi, HTTP_STATUS_OK, "application/octet-stream", (lws_filepos_t) pss->len, &p, end))
+        return -1;
+    if (lws_finalize_write_http_header(wsi, start, &p, end)) return -1;
+    if (!pss->len) return lws_http_transaction_completed(wsi);
+    lws_callback_on_writable(wsi);
+    return 0;
+}
 
 static int srv_callback(struct lws *wsi, enum lws_callback_reasons reason,
                         void *user, void *in, size_t len)
@@ -94,8 +108,33 @@ static int srv_callback(struct lws *wsi, enum lws_callback_reasons reason,
             int uri_len;
             g_http_method = lws_http_get_uri_and_method(wsi, &uri, &uri_len);
             g_http_requests++;
-            return -1; // 此用例在服务端核对请求行后关闭连接.
+            if (uri_len == 5 && !memcmp(uri, "/drop", 5)) return -1; // 模拟响应头到达前断开.
+            g_http_header_seen = lws_hdr_custom_copy(wsi, hdr, sizeof(hdr), "x-test-header:", 14) > 0 &&
+                !strcmp(hdr, "http-test");
+            g_http_length[0] = '\0';
+            lws_hdr_copy(wsi, g_http_length, sizeof(g_http_length), WSI_TOKEN_HTTP_CONTENT_LENGTH);
+            g_http_content_type[0] = '\0';
+            lws_hdr_copy(wsi, g_http_content_type, sizeof(g_http_content_type), WSI_TOKEN_HTTP_CONTENT_TYPE);
+            pss->len = 0;
+            if (g_http_method == LWSHUMETH_GET) {
+                pss->len = MAX_PAYLOAD_SIZE + 1; // 超过客户端单次读取容量, 验证分块交付.
+                memset(&pss->buf[LWS_PRE], 'G', (size_t) pss->len);
+            } else if (strcmp(g_http_length, "0")) {
+                return 0; // POST 在正文收齐后原样回显.
+            }
+            return http_reply(wsi, pss);
         }
+        case LWS_CALLBACK_HTTP_BODY:
+            if (len > SRV_RECV_MAX - (size_t) pss->len) return -1;
+            memcpy(&pss->buf[LWS_PRE] + pss->len, in, len);
+            pss->len += (int) len;
+            break;
+        case LWS_CALLBACK_HTTP_BODY_COMPLETION:
+            if (pss->len) return http_reply(wsi, pss);
+            break;
+        case LWS_CALLBACK_HTTP_WRITEABLE:
+            if (lws_write(wsi, &pss->buf[LWS_PRE], (size_t) pss->len, LWS_WRITE_HTTP_FINAL) < pss->len) return -1;
+            return lws_http_transaction_completed(wsi);
         case LWS_CALLBACK_FILTER_PROTOCOL_CONNECTION: {
             // 读取服务端实际收到的握手字段, 覆盖 lws 自动补全协议前缀的行为.
             g_srv_host[0] = g_srv_origin[0] = g_srv_query[0] = '\0';
@@ -309,6 +348,7 @@ typedef struct ClientCtx {
     int conn_error;
     int conn_error_state_bad;   /* CONNECT_ERROR 回调时运行时状态未清空 */
     int recv_count;
+    int recv_bytes;
     int writeable_count;
     int disconnect_count;
     int disconnect_state_bad;   /* DISCONNECTED 回调时运行时状态未清空 */
@@ -321,6 +361,7 @@ typedef struct ClientCtx {
     unsigned char send_buf[MAX_PAYLOAD_SIZE];
     int send_len;
     int send_type;          /* LWS_WRITE_TEXT / LWS_WRITE_BINARY */
+    const char *http_content_type;
 
     /* 最近一次接收 */
     unsigned char last_recv[MAX_PAYLOAD_SIZE];
@@ -357,11 +398,14 @@ static int evt_callback(unsigned short idx, int msgType)
                 memcpy(c->last_recv, w->recvBuf, (size_t) w->recvBufLen);
                 c->last_recv_len = w->recvBufLen;
                 c->last_recv_type = w->bufDataType;
+                c->recv_bytes += w->recvBufLen;
             }
             c->recv_count++;
             break;
         case WST_MSGTYPE_WRITEABLE:
             c->writeable_count++;
+            if (c->http_content_type)
+                snprintf(w->httpContentType, sizeof(w->httpContentType), "%s", c->http_content_type);
             if (c->pending_send) {
                 int copy_len = c->send_len;
                 if (copy_len < 0) copy_len = 0;
@@ -506,11 +550,11 @@ static void test_param_validation(void)
     EXPECT("disconnect: wsi 为 NULL => WST_INPUT_NULL", rc == WST_INPUT_NULL);
 }
 
-static void test_connect_error_unreachable(void)
+static void test_connect_error_unreachable(const char *scheme)
 {
     int idx = 0;
     char uri[64];
-    snprintf(uri, sizeof(uri), "ws://127.0.0.1:1/");  /* 1 端口大概率拒接 */
+    snprintf(uri, sizeof(uri), "%s://127.0.0.1:1/", scheme); // 1 端口大概率拒接.
     reset_client(idx, uri, URI_TYPE_IPV4);
     int rc = WstConnect(&g_clients[idx]);
     EXPECT("connect: 调用 WstConnect 返回成功（异步建链）", rc == WST_SUCCESSFUL);
@@ -754,6 +798,7 @@ static void test_authority(const char *host, const char *scheme)
 
 static void test_http_method(const char *scheme, int port, int idx, WstHttpMethod method)
 {
+    static const unsigned char body[] = {'P', 0, 'S', 'T'};
     char uri[64];
     snprintf(uri, sizeof(uri), "%s://127.0.0.1:%d/method", scheme, port);
     reset_client(idx, uri, URI_TYPE_IPV4);
@@ -761,13 +806,104 @@ static void test_http_method(const char *scheme, int port, int idx, WstHttpMetho
     client->httpMethod = (WstHttpMethod) 99;
     EXPECT("HTTP: 拒绝非法 method", WstConnect(client) == WST_CONNECT_FAILED && !client->wsi);
     reset_client(idx, uri, URI_TYPE_IPV4);
+    ClientCtx *ctx = &g_clientCtx[idx];
     if (method == WST_HTTP_GET) client->httpMethod = WST_HTTP_GET;
+    else queue_send(idx, body, sizeof(body), LWS_WRITE_BINARY);
+    client->customHeaders[0] = (WstHttpHeader) {"Content-Length:", "999"};
+    client->customHeaders[1] = (WstHttpHeader) {"TRANSFER-ENCODING", "chunked"};
+    client->customHeaders[2] = (WstHttpHeader) {"x-skip", "bad\rvalue"};
+    client->customHeaders[3] = (WstHttpHeader) {"x-test-header", "http-test"};
+    if (method == WST_HTTP_POST)
+        client->customHeaders[4] = (WstHttpHeader) {"Content-Type", "application/octet-stream"};
+    ctx->event_ret[WST_MSGTYPE_WRITEABLE] = 1;
+    ctx->event_ret[WST_MSGTYPE_RECEIVED] = 1;
     int target = g_http_requests + 1;
     int received = WstConnect(client) == WST_SUCCESSFUL && wait_until(&g_http_requests, target, 3000);
     EXPECT(uri, received && g_http_method == (method == WST_HTTP_GET ? LWSHUMETH_GET : LWSHUMETH_POST));
-    msec_t deadline = now_ms() + 3000;
-    while (client->wsi && now_ms() < deadline) poll_for(1);
-    EXPECT("HTTP: 服务端关闭后释放连接", !client->wsi);
+    EXPECT("HTTP 收到自定义头", received && g_http_header_seen);
+    EXPECT("HTTP 响应结束", wait_until(&ctx->disconnect_count, 1, 3000));
+    poll_for(20); // 继续处理底层关闭, 检查终结通知未重复.
+    EXPECT("HTTP 只通知一次成功和断开", ctx->conn_success == 1 && !ctx->conn_error &&
+        ctx->disconnect_count == 1 && !ctx->disconnect_state_bad && !client->wsi);
+    EXPECT("HTTP 按字节交付响应", ctx->last_recv_type == LWS_WRITE_BINARY);
+    if (method == WST_HTTP_GET) {
+        EXPECT("GET 不请求正文", !ctx->writeable_count && !g_http_length[0]);
+        EXPECT("GET 多次读取", ctx->recv_count >= 2 && ctx->recv_bytes == MAX_PAYLOAD_SIZE + 1);
+    } else {
+        EXPECT("POST 只取一次正文", ctx->writeable_count == 1 && !strcmp(g_http_length, "4"));
+        EXPECT("POST 兼容自定义正文类型", !strcmp(g_http_content_type, "application/octet-stream"));
+        EXPECT("POST 回显含 NUL 的正文", ctx->last_recv_len == (int) sizeof(body) &&
+            !memcmp(ctx->last_recv, body, sizeof(body)));
+    }
+}
+
+static void test_http_json(void)
+{
+    static const char body[] = "{\"a\":1}";
+    const int idx = 5;
+    ClientCtx *ctx = &g_clientCtx[idx];
+    WstClient *client = &g_clients[idx];
+    char uri[64];
+    snprintf(uri, sizeof(uri), "http://127.0.0.1:%d/json", TEST_PORT_WS);
+    reset_client(idx, uri, URI_TYPE_IPV4);
+    ctx->http_content_type = "application/json";
+    client->customHeaders[0] = (WstHttpHeader) {"Content-TYPE:", "text/plain"};
+    client->customHeaders[1] = (WstHttpHeader) {"x-test-header", "http-test"};
+    queue_send(idx, body, sizeof(body) - 1, LWS_WRITE_TEXT);
+    int started = WstConnect(client) == WST_SUCCESSFUL;
+    EXPECT("JSON POST 正常完成", started && wait_until(&ctx->disconnect_count, 1, 3000) && !ctx->conn_error);
+    EXPECT("WRITEABLE 提供的类型优先", ctx->writeable_count == 1 && !strcmp(g_http_content_type, "application/json"));
+    EXPECT("JSON 正文和后续头域送达", g_http_header_seen && !strcmp(g_http_length, "7") &&
+        ctx->last_recv_len == 7 && !memcmp(ctx->last_recv, body, sizeof(body) - 1));
+}
+
+static void test_http_post_edges(void)
+{
+    const int idx = 5;
+    ClientCtx *ctx = &g_clientCtx[idx];
+    WstClient *client = &g_clients[idx];
+    char uri[64];
+    snprintf(uri, sizeof(uri), "http://127.0.0.1:%d/empty", TEST_PORT_WS);
+    reset_client(idx, uri, URI_TYPE_IPV4);
+    ctx->http_content_type = "invalid\nvalue";
+    int started = WstConnect(client) == WST_SUCCESSFUL;
+    EXPECT("空 POST 正常结束", started && wait_until(&ctx->disconnect_count, 1, 3000) && ctx->writeable_count == 1 &&
+        ctx->conn_success == 1 && !ctx->recv_count && !strcmp(g_http_length, "0"));
+    EXPECT("跳过非法正文类型", !g_http_content_type[0] && !ctx->conn_error);
+    if (client->wsi) return;
+
+    reset_client(idx, uri, URI_TYPE_IPV4);
+    queue_send(idx, NULL, MAX_PAYLOAD_SIZE + 1, LWS_WRITE_BINARY);
+    int before = g_http_requests;
+    started = WstConnect(client) == WST_SUCCESSFUL;
+    EXPECT("POST 长度超限拒绝请求", started && wait_until(&ctx->conn_error, 1, 3000));
+    poll_for(20);
+    EXPECT("POST 失败仅上报一次错误", ctx->conn_error == 1 && !ctx->conn_error_state_bad &&
+        !ctx->disconnect_count && !client->wsi && g_http_requests == before);
+}
+
+static void test_http_early_close(void)
+{
+    const int idx = 5;
+    ClientCtx *ctx = &g_clientCtx[idx];
+    WstClient *client = &g_clients[idx];
+    char uri[64];
+    snprintf(uri, sizeof(uri), "http://127.0.0.1:%d/drop", TEST_PORT_WS);
+    reset_client(idx, uri, URI_TYPE_IPV4);
+    client->httpMethod = WST_HTTP_GET;
+    int started = WstConnect(client) == WST_SUCCESSFUL;
+    EXPECT("HTTP 响应头前断开", started && wait_until(&ctx->conn_error, 1, 3000) && !ctx->conn_error_state_bad &&
+        !ctx->conn_success && !ctx->disconnect_count && !client->wsi);
+    if (client->wsi) return;
+
+    snprintf(uri, sizeof(uri), "http://127.0.0.1:%d/method", TEST_PORT_WS);
+    reset_client(idx, uri, URI_TYPE_IPV4);
+    client->httpMethod = WST_HTTP_GET;
+    ctx->event_ret[WST_MSGTYPE_RECEIVED] = -1;
+    started = WstConnect(client) == WST_SUCCESSFUL;
+    EXPECT("HTTP 拒绝额外发送", started && WstSend(client) == WST_FAILED);
+    EXPECT("HTTP 接收回调中止", started && wait_until(&ctx->disconnect_count, 1, 3000) && ctx->conn_success == 1 &&
+        ctx->recv_count == 1 && !ctx->conn_error && !ctx->disconnect_state_bad && !client->wsi);
 }
 
 static void test_invalid_headers(void)
@@ -1299,13 +1435,17 @@ static void run_all_tests(void)
 
     /* 需要服务端的用例 */
     test_invalid_send_type();
-    test_connect_error_unreachable();
+    test_connect_error_unreachable("ws");
+    test_connect_error_unreachable("http");
     test_invalid_uri();
     test_invalid_headers();
     test_authority("127.0.0.1", "ws");
     test_authority("localhost", "ws");
     test_http_method("http", TEST_PORT_WS, 5, WST_HTTP_GET);
     test_http_method("http", TEST_PORT_WS, 5, WST_HTTP_POST);
+    test_http_json();
+    test_http_post_edges();
+    test_http_early_close();
     if (g_srv_has_wss) {
         test_http_method("https", TEST_PORT_WSS, 5, WST_HTTP_GET);
         test_http_method("https", TEST_PORT_WSS, 5, WST_HTTP_POST);

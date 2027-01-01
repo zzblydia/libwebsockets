@@ -25,7 +25,7 @@ typedef struct {
 } WstHttpHeader;
 
 // 首次使用时用 WstClient client = {0} 初始化, 再填写配置. 发起连接后保持对象地址和 callbackIndex 不变.
-// WebSocket 连接期间不得清零, 释放或复用对象. 进入 CONNECT_ERROR 或 DISCONNECTED 回调后即可释放或复用.
+// 连接期间不得清零, 释放或复用对象. 进入 CONNECT_ERROR 或 DISCONNECTED 回调后即可释放或复用.
 typedef struct {
     unsigned short callbackIndex; // 调用方指定的索引, 用于在事件回调中找到当前对象.
 
@@ -40,7 +40,7 @@ typedef struct {
 
     void *wsi; // 库维护的连接句柄, 调用方不可改写或释放. 异步关闭期间仍可能非空.
 
-    int bufDataType; // WRITEABLE 有数据时填写, RECEIVED 时读取. 取 LWS_WRITE_TEXT 或 LWS_WRITE_BINARY.
+    int bufDataType; // WebSocket 使用 LWS_WRITE_TEXT 或 LWS_WRITE_BINARY. HTTP 发送忽略此项, 接收为 LWS_WRITE_BINARY.
 
     // 仅在当前 WRITEABLE 回调中借用, 不得替换, 释放或留存指针.
     int maxSendBufLen; // 发送缓冲区容量, 单位为字节. 写入前先检查长度.
@@ -52,7 +52,9 @@ typedef struct {
     int recvBufLen; // recvBuf 的有效字节数. 数据不保证以 NUL 结尾.
 
     WstHttpHeader customHeaders[WST_MAX_CUSTOM_HEADERS]; // 握手时附加的自定义 HTTP 头域，name 为空则表示结束
+    // POST 在 CONNECT_SUCCESS 前自动触发一次 WRITEABLE 取正文, GET 不触发. 请求期间保持方法不变.
     WstHttpMethod httpMethod; // 仅 HTTP 和 HTTPS 使用, 清零初始化时为 POST.
+    char httpContentType[WS_GENERAL_LEN_256]; // POST 可在 WRITEABLE 中填写 MIME 类型, 为空时沿用自定义头.
 } WstClient;
 
 typedef enum {
@@ -85,7 +87,7 @@ int WstConnect(WstClient *client);
 
 int WstPoll(void); // 原样返回 lws_service 的结果, 调用方控制轮询间隔.
 
-int WstSend(WstClient *wstClient); // 调度失败返回 WST_FAILED, 成功仅表示可写请求已被接受.
+int WstSend(WstClient *wstClient); // 仅 WebSocket 可调度发送. 成功仅表示可写请求已被接受.
 
 int WstDisconnect(WstClient *client);
 
