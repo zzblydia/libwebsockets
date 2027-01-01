@@ -112,7 +112,7 @@ P1-05 和 P1-06 的 URI 及握手修复已通过当前库和 v4.3.3 的回环验
 ### P2-02 TLS 用例可能因环境配置而跳过
 
 - 问题状态: 待决策
-- 代码位置: ws-utils-main.c / start_server, test_tls_echo
+- 代码位置: ws-utils-dt.c / start_server, test_tls_echo
 - 问题详情: 固定监听 17681 和 17682. 证书或私钥找不到以及 TLS vhost 创建失败都会跳过 TLS 用例, 退出码仍可能成功.
 - 修改建议: 由构建系统传入端口和证书路径, 将预期有 TLS 的配置失败计入测试结果.
 - 决策结果: 当前需同时核对失败数和 TLS 用例输出.
@@ -121,7 +121,7 @@ P1-05 和 P1-06 的 URI 及握手修复已通过当前库和 v4.3.3 的回环验
 ### P2-03 回显服务端共用一条待发送消息的缓冲区
 
 - 问题状态: 待决策
-- 代码位置: ws-utils-main.c / srv_callback
+- 代码位置: ws-utils-dt.c / srv_callback
 - 问题详情: 前一条消息等待 SERVER_WRITEABLE 时, 下一次 RECEIVE 会继续向同一缓冲区追加数据. 现有串行回显测试不能验证多消息排队.
 - 修改建议: 控制接收时机或单独保存待发送消息, 加入连续两条消息和正常文本分片用例.
 - 决策结果: 重复连接, 重连, URI 和握手头已有覆盖.
@@ -130,7 +130,7 @@ P1-05 和 P1-06 的 URI 及握手修复已通过当前库和 v4.3.3 的回环验
 ### P2-06 套接字类型和测试程序依赖 POSIX
 
 - 问题状态: 待实测
-- 代码位置: ws-utils.c / ws_GetAddrInfo, ws-utils-main.c / now_ms, wait_until
+- 代码位置: ws-utils-internal.c / ws_GetAddrInfo, ws-utils-dt.c / now_ms, wait_until
 - 问题详情: lws 套接字传给 int 参数, 测试程序直接使用 unistd.h, usleep 和 clock_gettime. Windows 构建及句柄宽度尚未验证.
 - 修改建议: 使用 lws_sockfd_type 和平台计时接口, 增加目标平台构建检查.
 - 决策结果: 待 Windows 实测.
@@ -148,7 +148,7 @@ P1-05 和 P1-06 的 URI 及握手修复已通过当前库和 v4.3.3 的回环验
 ### P2-04 吞吐测试结果包含轮询休眠
 
 - 问题状态: 待决策
-- 代码位置: ws-utils-main.c / test_throughput, wait_until
+- 代码位置: ws-utils-dt.c / test_throughput, wait_until
 - 问题详情: 100 次串行往返的总耗时包含服务轮询和 usleep, 输出不能单独衡量库吞吐.
 - 修改建议: 标为含轮询的回环延迟, 需要吞吐指标时独立测量.
 - 决策结果: 待确认.

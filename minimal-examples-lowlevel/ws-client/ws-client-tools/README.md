@@ -9,15 +9,18 @@
 | 文件 | 说明 |
 |------|------|
 | `ws-utils.h` | 公共头文件, 定义结构体, 错误码, 消息类型, 函数接口 |
-| `ws-utils.c` | 工具实现 |
-| `ws-utils-main.c` | 调用示例 + 全量自测(内置 echo 服务端) |
-| `issue_list.md` | 待决策, 待实测及保持现状的评审问题 |
+| `ws-utils.c` | 客户端接口, lws 回调和连接状态管理 |
+| `ws-utils-internal.c`, `ws-utils-internal.h` | URI 解析, HTTP 头域校验和匹配, 套接字地址读取 |
+| `ws-utils-main.c` | 人工维护的调用示例, 由默认目标 `ws-client-tools` 构建 |
+| `ws-utils-dt.c` | `ws-utils.c` 的回归自测, 按需构建 `ws-client-tools-dt` |
+| `tmp/issue_list.md` | 待决策, 待实测及保持现状的评审问题 |
 
 ## 构建
 
 ```bash
-cmake .. -DCMAKE_BUILD_TYPE=DEBUG -DLWS_WITH_MINIMAL_EXAMPLES=ON -DLWS_WITH_NETLINK=OFF -DLWS_WITH_IPV6=ON -DLWS_WITH_ASYNC_DNS=ON
-make ws-client-tools
+cmake .. --fresh -DCMAKE_BUILD_TYPE=Debug -DLWS_WITH_MINIMAL_EXAMPLES=ON -DLWS_WITH_HTTP3=OFF \
+  -DLWS_WITH_NETLINK=OFF -DLWS_IPV6=ON -DLWS_WITH_SYS_ASYNC_DNS=ON
+cmake --build . --target ws-client-tools
 ```
 
 本示例要求 `LWS_ROLE_WS`, `LWS_WITH_SERVER`(内置测试服务端) 和 `LWS_WITH_CUSTOM_HEADERS`(私有头域).
@@ -308,7 +311,14 @@ while (WstPoll() >= 0) {
 
 ## 自测程序
 
-`ws-utils-main.c` 在同进程内拉起一个 ws/wss echo 服务端. 在构建目录运行 `./bin/ws-client-tools`, 检查 `Tests failed: 0` 和 TLS 用例是否执行. 完整用例覆盖:
+`ws-utils-dt.c` 在同进程内拉起一个 ws/wss echo 服务端. 后续针对 `ws-utils.c` 的回归用例统一放在 `ws-utils-dt.c`. 在构建目录显式构建并运行自测, 检查 `Tests failed: 0` 并确认 TLS 用例已执行.
+
+```sh
+cmake --build . --target ws-client-tools-dt
+./bin/ws-client-tools-dt
+```
+
+现有用例覆盖以下场景.
 
 - 参数校验: `WstInit/WstConnect/WstSend/WstDisconnect` 的 NULL/越界场景
 - 事件循环覆盖初始化后的轮询返回值和同一轮内重复提交可写请求.
