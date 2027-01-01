@@ -750,6 +750,8 @@ int WstConnect(WstClient *wstClient)
     conn_info.origin = authority;
     conn_info.protocol = NULL; // 不请求 WebSocket 子协议.
     conn_info.opaque_user_data = wstClient;
+    conn_info.iface = wstClient->clientIp[0] ? wstClient->clientIp : NULL;
+    // conn_info.local_port = wstClient->clientPort; // libwebsockets v4.4.0 起支持.
 
     if (!strcmp(protocol, WS_SCHEME_HTTP) || !strcmp(protocol, WS_SCHEME_HTTPS)) {
         conn_info.alpn = "http/1.1"; // v4.3.3 的 lws_hdr_custom_copy 不支持 HTTP/2 子流.

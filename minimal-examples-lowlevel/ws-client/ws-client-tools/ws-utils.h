@@ -46,7 +46,7 @@ typedef struct {
 typedef struct {
     unsigned short callbackIndex; // 调用方指定的索引, 用于在事件回调中找到当前对象.
 
-    char clientIp[WS_GENERAL_LEN_128]; // 库查询成功后写入本端 IP.
+    char clientIp[WS_GENERAL_LEN_128]; // 建链前填写网卡名或本端 IP, 留空由系统选择. 查询成功后回填实际 IP.
     unsigned short clientPort; // 本端端口, 不支持指定端口.
     char serverIp[WS_GENERAL_LEN_128]; // 库查询成功后写入对端 IP.
     unsigned short serverPort; // 对端端口.

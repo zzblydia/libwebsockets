@@ -56,6 +56,11 @@
 2. `WRITEABLE` 期间, 调用方先检查容量再写入借用的发送缓冲区, 设置实际字节数和发送类型. 指针由库维护.
 3. `RECEIVED` 和 `CONNECT_ERROR` 期间, 调用方按长度读取借用的接收数据或错误原因. 如需留存, 在回调内复制. 返回后指针可能仍非空, 但已失效. 终结回调内可以释放对象, 库不能在回调返回后再访问对象清理指针.
 
+## 指定客户端本端 IP 和端口
+
+1. 在 `WstConnect()` 前将网卡名或本端 IP 写入 `clientIp`, 并以 NUL 结尾. 建立新 socket 时通过 `lws_client_connect_info.iface` 绑定, 留空由系统选择. 查询成功后回填实际 IP. 重连时如需按网卡名绑定, 重新填写网卡名. 如需由系统选择, 将 `clientIp[0]` 置为 0.
+2. `clientPort` 接收实际本端端口. `conn_info.local_port = wstClient->clientPort` 保留为注释, libwebsockets v4.4.0 起支持该字段.
+
 ## 回调索引 (已完成)
 
 1. 原 153 行的 TODO "callbackIndex 定义没有意义" 和原 198 行的 TODO "callbackIndex 定义无意义" 已处理. 连接失败, 建立成功和关闭回调均直接使用 `wstClient->callbackIndex` 记录日志或投递事件.
