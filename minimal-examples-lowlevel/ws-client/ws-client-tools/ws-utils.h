@@ -1,11 +1,15 @@
 #ifndef WS_UTILS_H
 #define WS_UTILS_H
 
+#include <stdint.h>
+
 #define WS_GENERAL_LEN_128 128
 #define WS_GENERAL_LEN_256 256
 #define MAX_PAYLOAD_SIZE  10240   // lws 单次 RECEIVE 回调最大投递字节数（rx_buffer_size）
 #define MAX_MESSAGE_SIZE  102400  // 单条完整消息最大长度（分片累积上限）
-#define WST_MAX_CUSTOM_HEADERS 8 // 每个连接最多支持的自定义 HTTP 头域数量
+#define WST_MAX_CUSTOM_HEADERS 8 // 每个连接的短头域数量上限, 不含 longHeader.
+#define WST_MAX_LONG_HEADER_VALUE 10240 // 额外长头域值的字节上限, 不含 NUL.
+#define WST_HTTP_HEADER_BUFFER_SIZE 16384 // 单独为握手请求和响应头预留空间, 不改变正文和 WebSocket 消息上限.
 
 typedef enum {
     URI_TYPE_IPV4,
@@ -23,6 +27,12 @@ typedef struct {
     char name[WS_GENERAL_LEN_128];  // 头域名，如 "Authorization"，空字符串表示结束
     char value[WS_GENERAL_LEN_256]; // 头域值，如 "Bearer xxxxx"
 } WstHttpHeader;
+
+typedef struct {
+    char name[WS_GENERAL_LEN_128]; // 空名称禁用本项, 允许尾随冒号.
+    const char *value; // 调用方持有, 至少在收到 CONNECT_SUCCESS 或终结事件之前保持有效且不变.
+    int valueLen; // 有效字节数, 不含 NUL, 不得超过 WST_MAX_LONG_HEADER_VALUE.
+} WstLongHttpHeader;
 
 // 首次使用时用 WstClient client = {0} 初始化, 再填写配置. 发起连接后保持对象地址和 callbackIndex 不变.
 // 连接期间不得清零, 释放或复用对象. 进入 CONNECT_ERROR 或 DISCONNECTED 回调后即可释放或复用.
@@ -55,6 +65,9 @@ typedef struct {
     // POST 在 CONNECT_SUCCESS 前自动触发一次 WRITEABLE 取正文, GET 不触发. 请求期间保持方法不变.
     WstHttpMethod httpMethod; // 仅 HTTP 和 HTTPS 使用, 清零初始化时为 POST.
     char httpContentType[WS_GENERAL_LEN_256]; // POST 可在 WRITEABLE 中填写 MIME 类型, 为空时沿用自定义头.
+    unsigned int httpStatusCode; // HTTP 响应状态码, 在 CONNECT_SUCCESS 前设置, 下次发起连接时清零.
+    WstLongHttpHeader longHeader; // HTTP 和 WebSocket 均可使用, 在 WstConnect 前填写, 复用时按需清空.
+    uint16_t httpKeepWarmSecs; // 仅 HTTP(S) GET 使用. 0 禁用复用, 非 0 表示允许复用并设置空闲保留秒数.
 } WstClient;
 
 typedef enum {
@@ -84,6 +97,10 @@ typedef void (*Log2File)(int level, const char *line);
 int WstInit(EventCallback eventCallback, Log2File log2file); // 只允许调用一次;log2file为空则输出到标准输出
 
 int WstConnect(WstClient *client);
+
+// 仅在 HTTP 的 CONNECT_SUCCESS 回调中读取首个同名响应头. 传 NULL 和 0 查询长度, 复制时须为 NUL 留位.
+// 成功返回不含 NUL 的字节数. 缺失, 缓冲区不足或调用时机错误时返回 WST_FAILED, 不截断.
+int WstGetHttpResponseHeader(WstClient *client, const char *name, char *value, int capacity);
 
 int WstPoll(void); // 原样返回 lws_service 的结果, 调用方控制轮询间隔.
 

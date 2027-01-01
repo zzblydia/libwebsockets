@@ -11,6 +11,7 @@ set(SRCS  ws-utils-main.c ws-utils.c)
 set(requirements 1)
 require_lws_config(LWS_ROLE_WS 1 requirements)
 require_lws_config(LWS_WITH_SERVER 1 requirements)
+require_lws_config(LWS_WITH_CUSTOM_HEADERS 1 requirements)
 
 if (requirements)
     add_executable(${SAMP} ${SRCS})

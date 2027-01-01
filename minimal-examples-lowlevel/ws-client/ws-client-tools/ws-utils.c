@@ -34,6 +34,7 @@ typedef struct {
     unsigned char buf[LWS_PRE + MAX_PAYLOAD_SIZE]; // POST 发完后复用为响应读取缓冲区.
     int bodyLen;
     int established;
+    int headersAvailable; // 响应头只在同步通知 CONNECT_SUCCESS 时借给业务层.
 } HttpSessionData;
 
 static EventCallback g_eventCallback = NULL; // 自定义回调函数, 初始化设置
@@ -90,29 +91,43 @@ static int ws_ascii_alnum(unsigned char c)
     return (c >= '0' && c <= '9') || (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z');
 }
 
-// lws 按 NUL 读取名称, 按显式长度读取值. 两者都必须先在各自数组内找到结束符.
+static int header_value_valid(const char *value, int len)
+{
+    for (int i = 0; i < len; i++) {
+        unsigned char c = (unsigned char) value[i];
+        if (c < 0x20 || c == 0x7f) {
+            return 0;
+        }
+    }
+    return 1;
+}
+
 static int header_value_length(const char *value, size_t capacity)
 {
     const char *end = memchr(value, '\0', capacity);
-    if (!end) return -1;
-    for (const char *p = value; p < end; p++) {
-        unsigned char c = (unsigned char) *p;
-        if (c < 0x20 || c == 0x7f) return -1;
+    if (!end) {
+        return -1;
     }
-    return (int) (end - value);
+    int len = (int) (end - value);
+    return header_value_valid(value, len) ? len : -1;
 }
 
-static int ws_header_value_length(const WstHttpHeader *header)
+// 发送和查询使用相同的 HTTP token 规则. 返回值不含可选的尾随冒号.
+static int header_name_length(const char *name)
 {
-    const char *name_end = memchr(header->name, '\0', sizeof(header->name));
-    if (!name_end) return -1;
-
-    if (name_end > header->name && name_end[-1] == ':') name_end--; // 兼容 "Name:", 冒号只能出现在末尾.
-    if (name_end == header->name) return -1;
-    for (const char *p = header->name; p < name_end; p++) {
-        if (!ws_ascii_alnum((unsigned char) *p) && !strchr("!#$%&'*+-.^_`|~", *p)) return -1;
+    for (int i = 0; i < WS_GENERAL_LEN_128; i++) {
+        unsigned char c = (unsigned char) name[i];
+        if (!c) {
+            return i ? i : -1;
+        }
+        if (c == ':') {
+            return i && i + 1 < WS_GENERAL_LEN_128 && !name[i + 1] ? i : -1;
+        }
+        if (!ws_ascii_alnum(c) && !strchr("!#$%&'*+-.^_`|~", c)) {
+            return -1;
+        }
     }
-    return header_value_length(header->value, sizeof(header->value));
+    return -1;
 }
 
 // 仅比较已验证的 ASCII token, 兼容调用方在字段名末尾附加冒号.
@@ -120,8 +135,12 @@ static int http_header_matches(const char *name, const char *lowercase)
 {
     while (*lowercase) {
         char c = *name++;
-        if (c >= 'A' && c <= 'Z') c = (char) (c - 'A' + 'a');
-        if (c != *lowercase++) return 0;
+        if (c >= 'A' && c <= 'Z') {
+            c = (char) (c - 'A' + 'a');
+        }
+        if (c != *lowercase++) {
+            return 0;
+        }
     }
     return !*name || *name == ':';
 }
@@ -143,38 +162,57 @@ static void append_custom_headers(struct lws *wsi, WstClient *wstClient, unsigne
         }
     }
 
-    for (int i = 0; i < WST_MAX_CUSTOM_HEADERS; i++) {
-        const WstHttpHeader *header = &wstClient->customHeaders[i];
-        if (!header->name[0]) break;
-
-        // 调用者可以延迟填写握手头. 此处读取当前值, 单项校验失败不影响后续头域.
-        int value_len = ws_header_value_length(header);
-        if (value_len < 0) {
+    // -1 表示独立的长头域, 避免短头列表为空时漏发. 其余索引与 customHeaders 一致.
+    for (int i = -1; i < WST_MAX_CUSTOM_HEADERS; i++) {
+        const char *name, *value;
+        int value_len;
+        if (i < 0) {
+            const WstLongHttpHeader *header = &wstClient->longHeader;
+            if (!header->name[0]) {
+                continue;
+            }
+            name = header->name;
+            value = header->value;
+            value_len = header->valueLen;
+            if (!value || value_len < 0 || value_len > WST_MAX_LONG_HEADER_VALUE ||
+                !header_value_valid(value, value_len)) {
+                value_len = -1;
+            }
+        } else {
+            const WstHttpHeader *header = &wstClient->customHeaders[i];
+            if (!header->name[0]) {
+                break;
+            }
+            name = header->name;
+            value = header->value;
+            value_len = header_value_length(value, sizeof(header->value));
+        }
+        if (value_len < 0 || header_name_length(name) < 0) {
             lwsl_wsi_warn(wsi, "idx %u skip invalid custom header %d", wstClient->callbackIndex, i);
             continue;
         }
         // HTTP 请求体由本层定长发送, 不能让自定义头改变报文边界.
-        if (http && (http_header_matches(header->name, "content-length") ||
-            http_header_matches(header->name, "transfer-encoding"))) {
+        if (http && (http_header_matches(name, "content-length") || http_header_matches(name, "transfer-encoding"))) {
             lwsl_wsi_warn(wsi, "idx %u skip HTTP framing header %d", wstClient->callbackIndex, i);
             continue;
         }
-        int isContentType = http && http_header_matches(header->name, "content-type");
+        int isContentType = http && http_header_matches(name, "content-type");
         if (isContentType && hasContentType) {
             lwsl_wsi_warn(wsi, "idx %u skip duplicate Content-Type %d", wstClient->callbackIndex, i);
             continue;
         }
         // v4.3.3 空间不足时可能已写入部分名称. 仅在整项成功后推进指针, 让下一项覆盖残留字节.
         unsigned char *next = *p;
-        if (lws_add_http_header_by_name(wsi, (const unsigned char *) header->name,
-            (const unsigned char *) header->value, value_len, &next, end)) {
+        if (lws_add_http_header_by_name(wsi, (const unsigned char *) name, (const unsigned char *) value, value_len,
+            &next, end)) {
             lwsl_wsi_warn(wsi, "idx %u skip custom header %d: append failed", wstClient->callbackIndex, i);
             continue;
         }
         *p = next;
-        if (isContentType) hasContentType = 1;
-        lwsl_wsi_user(wsi, "idx %u append header: %.*s", wstClient->callbackIndex, (int) sizeof(header->name),
-            header->name);
+        if (isContentType) {
+            hasContentType = 1;
+        }
+        lwsl_wsi_user(wsi, "idx %u append header: %s", wstClient->callbackIndex, name);
     }
 }
 
@@ -413,13 +451,6 @@ int ws_client_callback_closed(struct lws *wsi, WstClient *wstClient)
 }
 
 
-static int http_request_error(struct lws *wsi, WstClient *client, const char *message)
-{
-    // 部分 lws 版本在组装请求失败后直接销毁 wsi. 先解绑并通知, 后续错误或关闭事件不再访问 client.
-    ws_client_callback_connect_error(wsi, client, (void *) message, strlen(message));
-    return WST_FAILED;
-}
-
 static int http_prepare_request(struct lws *wsi, WstClient *client, HttpSessionData *data, void *in, size_t len)
 {
     unsigned char **p = in, *end = *p + len;
@@ -437,17 +468,32 @@ static int http_prepare_request(struct lws *wsi, WstClient *client, HttpSessionD
     client->sendBuf = NULL;
     client->sendBufLen = NULL;
     client->maxSendBufLen = 0;
-    if (ret < 0) return http_request_error(wsi, client, "HTTP POST cancelled");
-    if (data->bodyLen < 0 || data->bodyLen > MAX_PAYLOAD_SIZE)
-        return http_request_error(wsi, client, "invalid HTTP POST length");
+    // 部分 lws 版本在组装请求失败后直接销毁 wsi. 先解绑并通知, 后续错误或关闭事件不再访问 client.
+    if (ret < 0) {
+        const char *message = "HTTP POST cancelled";
+        ws_client_callback_connect_error(wsi, client, (void *) message, strlen(message));
+        return WST_FAILED;
+    }
+    if (data->bodyLen < 0 || data->bodyLen > MAX_PAYLOAD_SIZE) {
+        const char *message = "invalid HTTP POST length";
+        ws_client_callback_connect_error(wsi, client, (void *) message, strlen(message));
+        return WST_FAILED;
+    }
     // 优先写入定长请求必需的字段, 避免可选头域耗尽剩余空间.
-    if (lws_add_http_header_content_length(wsi, (lws_filepos_t) data->bodyLen, p, end))
-        return http_request_error(wsi, client, "HTTP Content-Length append failed");
+    if (lws_add_http_header_content_length(wsi, (lws_filepos_t) data->bodyLen, p, end)) {
+        const char *message = "HTTP Content-Length append failed";
+        ws_client_callback_connect_error(wsi, client, (void *) message, strlen(message));
+        return WST_FAILED;
+    }
     append_custom_headers(wsi, client, p, end, 1);
 
     if (data->bodyLen) {
         lws_client_http_body_pending(wsi, 1);
-        if (lws_callback_on_writable(wsi) <= 0) return http_request_error(wsi, client, "HTTP POST scheduling failed");
+        if (lws_callback_on_writable(wsi) <= 0) {
+            const char *message = "HTTP POST scheduling failed";
+            ws_client_callback_connect_error(wsi, client, (void *) message, strlen(message));
+            return WST_FAILED;
+        }
     }
     return WST_SUCCESSFUL;
 }
@@ -469,35 +515,57 @@ static int HttpCallback(struct lws *wsi, enum lws_callback_reasons reason, void 
     HttpSessionData *data = user;
     int ret = WST_SUCCESSFUL;
 
-    if (!client) return WST_SUCCESSFUL; // 协议级事件或已在终结回调前解绑.
+    if (!client) {
+        return WST_SUCCESSFUL; // 协议级事件或已在终结回调前解绑.
+    }
     switch (reason) {
         case LWS_CALLBACK_CLIENT_APPEND_HANDSHAKE_HEADER:
-            if (!data) return http_request_error(wsi, client, "missing HTTP session");
+            if (!data) {
+                const char *message = "missing HTTP session";
+                ws_client_callback_connect_error(wsi, client, (void *) message, strlen(message));
+                return WST_FAILED;
+            }
             return http_prepare_request(wsi, client, data, in, len);
         case LWS_CALLBACK_CLIENT_HTTP_WRITEABLE: {
-            if (!data || !data->bodyLen) break; // GET, 空 POST 或额外的可写通知.
+            if (!data || !data->bodyLen) {
+                break; // GET, 空 POST 或额外的可写通知.
+            }
             int bodyLen = data->bodyLen;
             data->bodyLen = 0;
             lws_client_http_body_pending(wsi, 0);
-            if (lws_write(wsi, &data->buf[LWS_PRE], (size_t) bodyLen, LWS_WRITE_HTTP_FINAL) < bodyLen)
-                return http_request_error(wsi, client, "HTTP POST write failed");
+            if (lws_write(wsi, &data->buf[LWS_PRE], (size_t) bodyLen, LWS_WRITE_HTTP_FINAL) < bodyLen) {
+                const char *message = "HTTP POST write failed";
+                ws_client_callback_connect_error(wsi, client, (void *) message, strlen(message));
+                return WST_FAILED;
+            }
             break;
         }
         case LWS_CALLBACK_ESTABLISHED_CLIENT_HTTP:
-            if (!data) return http_request_error(wsi, client, "missing HTTP session");
+            if (!data) {
+                const char *message = "missing HTTP session";
+                ws_client_callback_connect_error(wsi, client, (void *) message, strlen(message));
+                return WST_FAILED;
+            }
             data->established = 1;
-            lwsl_wsi_user(wsi, "idx %u HTTP status %u", client->callbackIndex, lws_http_client_http_response(wsi));
+            client->httpStatusCode = lws_http_client_http_response(wsi);
+            lwsl_wsi_user(wsi, "idx %u HTTP status %u", client->callbackIndex, client->httpStatusCode);
+            data->headersAvailable = 1;
             ret = ws_client_callback_established(wsi, client);
+            data->headersAvailable = 0;
             break;
         case LWS_CALLBACK_RECEIVE_CLIENT_HTTP: {
             // 此事件只提示可读. lws 去除分块编码后同步投递 READ, 期间可能已完成请求并释放 client.
-            if (!data) return WST_FAILED;
+            if (!data) {
+                return WST_FAILED;
+            }
             char *buf = (char *) &data->buf[LWS_PRE];
             int capacity = MAX_PAYLOAD_SIZE;
             return lws_http_client_read(wsi, &buf, &capacity) < 0 ? WST_FAILED : WST_SUCCESSFUL;
         }
         case LWS_CALLBACK_RECEIVE_CLIENT_HTTP_READ:
-            if (len > INT_MAX || (!in && len)) return WST_FAILED;
+            if (len > INT_MAX || (!in && len)) {
+                return WST_FAILED;
+            }
             client->recvBuf = in;
             client->recvBufLen = (int) len;
             client->bufDataType = LWS_WRITE_BINARY;
@@ -509,9 +577,14 @@ static int HttpCallback(struct lws *wsi, enum lws_callback_reasons reason, void 
         case LWS_CALLBACK_COMPLETED_CLIENT_HTTP:
         case LWS_CALLBACK_CLOSED_CLIENT_HTTP:
             // 对端关闭可能是响应的结束标志, 也可能在响应头到达前就发生.
-            if (!data || !data->established) return http_request_error(wsi, client, "closed before HTTP response");
-            ret = ws_client_callback_closed(wsi, client);
-            break;
+            if (!data || !data->established) {
+                const char *message = "closed before HTTP response";
+                ws_client_callback_connect_error(wsi, client, (void *) message, strlen(message));
+                return WST_FAILED;
+            }
+            // DISCONNECTED 结束本次请求. 完成回调返回 0, 让 lws 继续管理可复用的 TCP 连接.
+            ws_client_callback_closed(wsi, client);
+            return WST_SUCCESSFUL;
         default:
             break;
     }
@@ -541,12 +614,16 @@ int WstCallback(struct lws *wsi, enum lws_callback_reasons reason, void *user, v
         case LWS_CALLBACK_CLIENT_APPEND_HANDSHAKE_HEADER: {
             // todo 这里如果不特殊处理会怎样
             unsigned char **p = in;
-            if (wstClient) append_custom_headers(wsi, wstClient, p, *p + len, 0);
+            if (wstClient) {
+                append_custom_headers(wsi, wstClient, p, *p + len, 0);
+            }
             break;
         }
         case LWS_CALLBACK_CLIENT_CONNECTION_ERROR:
             // 较新版本还会补发连接错误, 已解绑的连接不能再次通知业务层.
-            if (wstClient) ret = ws_client_callback_connect_error(wsi, wstClient, in, len);
+            if (wstClient) {
+                ret = ws_client_callback_connect_error(wsi, wstClient, in, len);
+            }
             break;
         case LWS_CALLBACK_CLIENT_ESTABLISHED:
             ret = ws_client_callback_established(wsi, wstClient);
@@ -599,8 +676,8 @@ int WstInit(EventCallback eventCallback, Log2File log2file)
     // 设置全局context属性
     g_contextInfo.port = CONTEXT_PORT_NO_LISTEN;
     g_contextInfo.protocols = g_protocols;
-    g_contextInfo.pt_serv_buf_size = MAX_PAYLOAD_SIZE;
-    g_contextInfo.max_http_header_data = MAX_PAYLOAD_SIZE;
+    g_contextInfo.pt_serv_buf_size = WST_HTTP_HEADER_BUFFER_SIZE;
+    g_contextInfo.max_http_header_data = WST_HTTP_HEADER_BUFFER_SIZE;
 
     // 以下超时时间基于业务层要求设置
     g_contextInfo.connect_timeout_secs = WST_CONNECT_TIMEOUT_SECS; // 连接超时时间
@@ -615,7 +692,7 @@ int WstInit(EventCallback eventCallback, Log2File log2file)
     return WST_SUCCESSFUL;
 }
 
-struct lws_vhost *create_vhost(const char *vhost_name, const char *certPath, UriType serverUriType)
+static struct lws_vhost *create_vhost(const char *vhost_name, const char *certPath, UriType serverUriType)
 {
     struct lws_vhost *vh = lws_get_vhost_by_name(g_context, vhost_name);
     if (vh != NULL) {
@@ -625,7 +702,6 @@ struct lws_vhost *create_vhost(const char *vhost_name, const char *certPath, Uri
     struct lws_context_creation_info create_info = g_contextInfo;
     create_info.vhost_name = vhost_name;
     create_info.options |= LWS_SERVER_OPTION_EXPLICIT_VHOSTS;
-
     // 域名场景禁用 IPv6, 避免触发 AAAA DNS 请求
     if (serverUriType == URI_TYPE_DOMAIN) {
         create_info.options |= LWS_SERVER_OPTION_DISABLE_IPV6;
@@ -646,12 +722,18 @@ static int ws_domain_valid(const char *address)
     const char *label = address;
     while (*label) {
         size_t len = strcspn(label, ".");
-        if (!len || len > 63 || label[0] == '-' || label[len - 1] == '-') return 0;
+        if (!len || len > 63 || label[0] == '-' || label[len - 1] == '-') {
+            return 0;
+        }
         for (size_t i = 0; i < len; i++) {
-            if (!ws_ascii_alnum((unsigned char) label[i]) && label[i] != '-') return 0;
+            if (!ws_ascii_alnum((unsigned char) label[i]) && label[i] != '-') {
+                return 0;
+            }
         }
         label += len;
-        if (*label) label++; // 完全限定域名允许以一个点结尾.
+        if (*label) {
+            label++; // 完全限定域名允许以一个点结尾.
+        }
     }
     return 1;
 }
@@ -663,28 +745,38 @@ static int ws_parse_host(const char *host, const char *end, char *address, UriTy
     if (bracketed) {
         host++;
         addr_end = memchr(host, ']', (size_t) (end - host));
-        if (!addr_end) return -1;
+        if (!addr_end) {
+            return -1;
+        }
         *port_start = addr_end + 1;
     } else {
         addr_end = memchr(host, ':', (size_t) (end - host));
-        if (!addr_end) addr_end = end;
+        if (!addr_end) {
+            addr_end = end;
+        }
         *port_start = addr_end;
     }
 
     size_t len = (size_t) (addr_end - host);
-    if (!len || len >= WS_GENERAL_LEN_128) return -1;
+    if (!len || len >= WS_GENERAL_LEN_128) {
+        return -1;
+    }
     memcpy(address, host, len);
     address[len] = '\0';
 
     struct in_addr ipv4;
     struct in6_addr ipv6;
     if (bracketed) {
-        if (inet_pton(AF_INET6, address, &ipv6) != 1) return -1;
+        if (inet_pton(AF_INET6, address, &ipv6) != 1) {
+            return -1;
+        }
         *type = URI_TYPE_IPV6;
     } else if (inet_pton(AF_INET, address, &ipv4) == 1) {
         *type = URI_TYPE_IPV4;
     } else {
-        if (strspn(address, "0123456789.") == len || !ws_domain_valid(address)) return -1;
+        if (strspn(address, "0123456789.") == len || !ws_domain_valid(address)) {
+            return -1;
+        }
         *type = URI_TYPE_DOMAIN;
     }
     return 0;
@@ -702,24 +794,34 @@ static int ParseServerUrl(const char *uri, char *address, int *port, char *path,
             break;
         }
     }
-    if (!host) return -1;
+    if (!host) {
+        return -1;
+    }
 
     const char *target = host + strcspn(host, "/?");
     const char *port_start;
-    if (ws_parse_host(host, target, address, type, &port_start)) return -1;
+    if (ws_parse_host(host, target, address, type, &port_start)) {
+        return -1;
+    }
     *port = !strcmp(*protocol, WS_SCHEME_WSS) || !strcmp(*protocol, WS_SCHEME_HTTPS) ? 443 : 80;
     if (port_start != target) {
-        if (*port_start++ != ':' || *port_start < '0' || *port_start > '9') return -1;
+        if (*port_start++ != ':' || *port_start < '0' || *port_start > '9') {
+            return -1;
+        }
         char *end;
         errno = 0;
         long value = strtol(port_start, &end, 10);
-        if (errno || end != target || value < 1 || value > 65535) return -1;
+        if (errno || end != target || value < 1 || value > 65535) {
+            return -1;
+        }
         *port = (int) value;
     }
 
     for (const char *p = target; *p; p++) {
         if (*p == '%') {
-            if (!isxdigit((unsigned char) p[1]) || !isxdigit((unsigned char) p[2])) return -1;
+            if (!isxdigit((unsigned char) p[1]) || !isxdigit((unsigned char) p[2])) {
+                return -1;
+            }
             p += 2;
         } else if (!ws_ascii_alnum((unsigned char) *p) && !strchr("-._~!$&'()*+,;=:@/?", *p)) {
             return -1;
@@ -743,6 +845,7 @@ int WstConnect(WstClient *wstClient)
         return WST_ALREADY_CONNECTED;
     }
 
+    wstClient->httpStatusCode = 0;
     lwsl_cx_user(g_context, "idx %u connect to server %s with certPath %s", wstClient->callbackIndex,
         wstClient->serverUri, wstClient->certPath);
 
@@ -779,10 +882,23 @@ int WstConnect(WstClient *wstClient)
     conn_info.opaque_user_data = wstClient;
 
     if (!strcmp(protocol, WS_SCHEME_HTTP) || !strcmp(protocol, WS_SCHEME_HTTPS)) {
+        conn_info.alpn = "http/1.1"; // v4.3.3 的 lws_hdr_custom_copy 不支持 HTTP/2 子流.
         conn_info.ssl_connection = LCCSCF_HTTP_NO_FOLLOW_REDIRECT; // 防止向重定向地址重发头域和正文.
         conn_info.method = "POST";
         if (wstClient->httpMethod == WST_HTTP_GET) {
             conn_info.method = "GET";
+            // lws 的 keep_warm_secs 为 0 时默认保留 5 秒, 因此用 PIPELINE 开关区分是否允许复用.
+            if (wstClient->httpKeepWarmSecs) {
+                conn_info.ssl_connection |= LCCSCF_PIPELINE;
+                conn_info.keep_warm_secs = wstClient->httpKeepWarmSecs;
+#if LWS_LIBRARY_VERSION_NUMBER == 4003003 && !defined(LWS_WITH_SOCKS5)
+                // v4.3.3 用 host 保存连接, 却用 address 查找. 域名和 IPv4 需保持二者相同, 端口单独参与匹配.
+                // 此模式下 Host 不含端口. IPv6 必须保留方括号, 因此在该版本上可能无法复用.
+                if (addressType != URI_TYPE_IPV6) {
+                    conn_info.host = address;
+                }
+#endif
+            }
         } else if (wstClient->httpMethod != WST_HTTP_POST) {
             lwsl_cx_err(g_context, "idx %u invalid httpMethod %d", wstClient->callbackIndex,
                 (int) wstClient->httpMethod);
@@ -811,6 +927,76 @@ int WstConnect(WstClient *wstClient)
     return WST_SUCCESSFUL;
 }
 
+int WstGetHttpResponseHeader(WstClient *client, const char *name, char *value, int capacity)
+{
+    if (value && capacity > 0) {
+        value[0] = '\0';
+    }
+    if (!client || !client->wsi || !name || (value ? capacity <= 0 : capacity != 0)) {
+        return WST_FAILED;
+    }
+
+    struct lws *wsi = client->wsi;
+    const struct lws_protocols *protocol = lws_get_protocol(wsi);
+    if (!protocol || protocol->callback != HttpCallback || lws_get_opaque_user_data(wsi) != client) {
+        return WST_FAILED;
+    }
+    HttpSessionData *data = lws_wsi_user(wsi);
+    if (!data || !data->headersAvailable) {
+        return WST_FAILED;
+    }
+
+    // v4.3.3 对私有头按字节匹配, 解析器保存的是小写名称和结尾的冒号.
+    char key[WS_GENERAL_LEN_128 + 1];
+    int n = header_name_length(name);
+    if (n < 0) {
+        return WST_FAILED;
+    }
+    for (int i = 0; i < n; i++) {
+        char c = name[i];
+        key[i] = c >= 'A' && c <= 'Z' ? (char) (c - 'A' + 'a') : c;
+    }
+    key[n++] = ':';
+    key[n] = '\0';
+
+    // lws 已识别的头域存放在 token 表中, 无法通过 custom 接口读取.
+    for (int i = 0; i < WSI_TOKEN_COUNT; i++) {
+        enum lws_token_indexes token = (enum lws_token_indexes) i;
+        const unsigned char *known = lws_token_to_string(token);
+        if (!known || strcmp((const char *) known, key)) {
+            continue;
+        }
+        int len = lws_hdr_fragment_length(wsi, token, 0);
+        if (!len) {
+            char empty[1];
+            return lws_hdr_copy_fragment(wsi, empty, sizeof(empty), token, 0) == 0 ? 0 : WST_FAILED;
+        }
+        if (!value) {
+            return len;
+        }
+        if (capacity <= len) {
+            return WST_FAILED;
+        }
+        return lws_hdr_copy_fragment(wsi, value, capacity, token, 0) == len ? len : WST_FAILED;
+    }
+
+#if defined(LWS_WITH_CUSTOM_HEADERS)
+    int len = lws_hdr_custom_length(wsi, key, n);
+    if (len < 0) {
+        return WST_FAILED;
+    }
+    if (!value) {
+        return len;
+    }
+    if (capacity <= len) {
+        return WST_FAILED;
+    }
+    return lws_hdr_custom_copy(wsi, value, capacity, key, n) == len ? len : WST_FAILED;
+#else
+    return WST_FAILED;
+#endif
+}
+
 int WstPoll(void)
 {
     return lws_service(g_context, -1); // 非阻塞轮询, 保留 lws 的服务结果供调用方决定是否继续.
@@ -821,8 +1007,13 @@ int WstSend(WstClient *wstClient)
     if (wstClient == NULL || wstClient->wsi == NULL) {
         return WST_INPUT_NULL;
     }
+
+    // todo 如下代码针对http 待定
     const struct lws_protocols *protocol = lws_get_protocol(wstClient->wsi);
-    if (protocol && protocol->callback == HttpCallback) return WST_FAILED; // HTTP 在发送请求头前已确定正文.
+    if (protocol && protocol->callback == HttpCallback) {
+        return WST_FAILED; // HTTP 在发送请求头前已确定正文.
+    }
+
     // lws 返回 0 表示连接不可写, 负值表示调度失败. 正值仅表示请求已接受, 多次请求可能合并.
     return lws_callback_on_writable(wstClient->wsi) > 0 ? WST_SUCCESSFUL : WST_FAILED;
 }
