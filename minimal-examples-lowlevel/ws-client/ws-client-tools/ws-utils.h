@@ -24,28 +24,32 @@ typedef struct {
     char value[WS_GENERAL_LEN_256]; // 头域值，如 "Bearer xxxxx"
 } WstHttpHeader;
 
+// 首次使用时用 WstClient client = {0} 初始化, 再填写配置. 发起连接后保持对象地址和 callbackIndex 不变.
+// WebSocket 连接期间不得清零, 释放或复用对象. 进入 CONNECT_ERROR 或 DISCONNECTED 回调后即可释放或复用.
 typedef struct {
-    unsigned short callbackIndex;   // 记录调用者序号,回调时返回,初始化以后不再变化.
+    unsigned short callbackIndex; // 调用方指定的索引, 用于在事件回调中找到当前对象.
 
-    char clientIp[WS_GENERAL_LEN_128];  // 指定客户端ip或者建立连接后记录使用的本端ip.
-    unsigned short clientPort;      // 记录使用的本端ip端口, 因为暂不支持指定客户端端口
-    char serverIp[WS_GENERAL_LEN_128];  // 建立连接后记录使用的远端ip.
-    unsigned short serverPort;      // 建立连接后记录使用的远端端口
+    char clientIp[WS_GENERAL_LEN_128]; // 库查询成功后写入本端 IP.
+    unsigned short clientPort; // 本端端口, 不支持指定端口.
+    char serverIp[WS_GENERAL_LEN_128]; // 库查询成功后写入对端 IP.
+    unsigned short serverPort; // 对端端口.
 
     char serverUriType; // 取值必须合法, 建链时由 URI 判定实际地址类型.
     char serverUri[WS_GENERAL_LEN_256]; // 前缀必须为 wss/https/ws/http
     char certPath[WS_GENERAL_LEN_256]; // 客户端证书路径, 当前仅支持单向认证（映射 client_ssl_cert_filepath）.
 
-    void *wsi;
+    void *wsi; // 库维护的连接句柄, 调用方不可改写或释放. 异步关闭期间仍可能非空.
 
-    int bufDataType; // 发送或者接收的数据类型, 二进制还是文本
+    int bufDataType; // WRITEABLE 有数据时填写, RECEIVED 时读取. 取 LWS_WRITE_TEXT 或 LWS_WRITE_BINARY.
 
-    int maxSendBufLen;  // 最大可发送数据长度
-    char *sendBuf;      // 指向发送缓冲区
-    int *sendBufLen;    // 发送缓冲区的实际大小
+    // 仅在当前 WRITEABLE 回调中借用, 不得替换, 释放或留存指针.
+    int maxSendBufLen; // 发送缓冲区容量, 单位为字节. 写入前先检查长度.
+    char *sendBuf; // 调用方写入本次要发送的数据.
+    int *sendBufLen; // 调用方设置 *sendBufLen 为实际写入字节数, 0 表示跳过本次发送.
 
-    char *recvBuf;  // 指向接收缓冲区
-    int recvBufLen; // 实际接收的数据长度.
+    // 仅在 RECEIVED 或 CONNECT_ERROR 回调中借用, 不得修改或释放. 需要留存时在回调内复制.
+    char *recvBuf; // 接收数据或连接错误原因, 可能为 NULL. 回调返回后即使非空也不可解引用.
+    int recvBufLen; // recvBuf 的有效字节数. 数据不保证以 NUL 结尾.
 
     WstHttpHeader customHeaders[WST_MAX_CUSTOM_HEADERS]; // 握手时附加的自定义 HTTP 头域，name 为空则表示结束
     WstHttpMethod httpMethod; // 仅 HTTP 和 HTTPS 使用, 清零初始化时为 POST.
@@ -79,9 +83,9 @@ int WstInit(EventCallback eventCallback, Log2File log2file); // 只允许调用�
 
 int WstConnect(WstClient *client);
 
-void WstPoll(); // 需要调用者控制休眠以防止cpu 100%
+int WstPoll(void); // 原样返回 lws_service 的结果, 调用方控制轮询间隔.
 
-int WstSend(WstClient *wstClient);
+int WstSend(WstClient *wstClient); // 调度失败返回 WST_FAILED, 成功仅表示可写请求已被接受.
 
 int WstDisconnect(WstClient *client);
 

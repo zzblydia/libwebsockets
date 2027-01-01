@@ -150,22 +150,21 @@ int ws_client_callback_connect_error(struct lws *wsi, WstClient *wstClient, void
         return WST_FAILED;
     }
 
-    unsigned short callbackIndex = wstClient->callbackIndex;
-
     int ret = ws_GetAddrInfo(lws_get_socket_fd(wsi), DIR_LOCAL, wstClient->clientIp, &wstClient->clientPort);
     if (ret != WST_SUCCESSFUL) {
-        lwsl_wsi_warn(wsi, "idx %u ws_GetAddrInfo client failed", callbackIndex); // 失败只是影响获取本端信息
+        lwsl_wsi_warn(wsi, "idx %u ws_GetAddrInfo client failed", wstClient->callbackIndex); // 仅影响本端信息.
     }
 
     int reasonLen = len > INT_MAX ? INT_MAX : (int) len;
-    lwsl_wsi_user(wsi, "idx %u connect_error with %s:%u len %zu, reason %.*s", callbackIndex, wstClient->clientIp,
-        wstClient->clientPort, len, in ? reasonLen : 0, in ? (const char *) in : "");
+    lwsl_wsi_user(wsi, "idx %u connect_error with %s:%u len %zu, reason %.*s", wstClient->callbackIndex,
+        wstClient->clientIp, wstClient->clientPort, len, in ? reasonLen : 0, in ? (const char *) in : "");
 
     // 仅当 wsi 仍属于本客户端时清理运行时状态, 避免误清同一 WstClient 上已建立的新连接.
     if (wstClient->wsi == NULL || wstClient->wsi == wsi) {
         wstClient->sendBuf = NULL;
         wstClient->sendBufLen = NULL;
         wstClient->maxSendBufLen = 0;
+
         wstClient->recvBuf = in; // CONNECT_ERROR 的错误原因通过 recvBuf/recvBufLen 在回调期间提供给上层.
         wstClient->recvBufLen = (int) len;
     }
@@ -178,7 +177,7 @@ int ws_client_callback_connect_error(struct lws *wsi, WstClient *wstClient, void
     // 之后即使 lws 投递 WSI_DESTROY, 也不会访问已释放的 WstClient.
     lws_set_opaque_user_data(wsi, NULL);
 
-    return g_eventCallback(callbackIndex, WST_MSGTYPE_CONNECT_ERROR);
+    return g_eventCallback(wstClient->callbackIndex, WST_MSGTYPE_CONNECT_ERROR);
 }
 
 int ws_client_callback_established(struct lws *wsi, WstClient *wstClient)
@@ -193,25 +192,22 @@ int ws_client_callback_established(struct lws *wsi, WstClient *wstClient)
         return WST_INPUT_NULL;
     }
 
-    unsigned short callbackIndex = wstClient->callbackIndex;
-
-    lwsl_wsi_user(wsi, "idx %u connect established", callbackIndex);
+    lwsl_wsi_user(wsi, "idx %u connect established", wstClient->callbackIndex);
 
     int ret = ws_GetAddrInfo(lws_get_socket_fd(wsi), DIR_LOCAL, wstClient->clientIp, &wstClient->clientPort);
     if (ret != 0) {
-        lwsl_wsi_warn(wsi, "idx %u ws_GetAddrInfo client failed", callbackIndex);
+        lwsl_wsi_warn(wsi, "idx %u ws_GetAddrInfo client failed", wstClient->callbackIndex);
     }
     ret = ws_GetAddrInfo(lws_get_socket_fd(wsi), DIR_PEER, wstClient->serverIp, &wstClient->serverPort);
     if (ret != 0) {
-        lwsl_wsi_warn(wsi, "idx %u ws_GetAddrInfo server failed", callbackIndex);
+        lwsl_wsi_warn(wsi, "idx %u ws_GetAddrInfo server failed", wstClient->callbackIndex);
     }
 
-    lwsl_wsi_user(wsi, "idx %u client with %s:%u to server %s:%u", callbackIndex, wstClient->clientIp,
+    lwsl_wsi_user(wsi, "idx %u client with %s:%u to server %s:%u", wstClient->callbackIndex, wstClient->clientIp,
         wstClient->clientPort, wstClient->serverIp, wstClient->serverPort);
 
     // 业务回调必须放在函数最后, 回调之后不再访问 wstClient 或 wsi
-    ret = g_eventCallback(callbackIndex, WST_MSGTYPE_CONNECT_SUCCESS);
-    return ret;
+    return g_eventCallback(wstClient->callbackIndex, WST_MSGTYPE_CONNECT_SUCCESS);
 }
 
 int ws_client_callback_received(struct lws *wsi, WstClient *wstClient, void *in, size_t len, void *user)
@@ -316,22 +312,27 @@ int ws_client_callback_writeable(struct lws *wsi, WstClient *wstClient, void *us
         data->len = MAX_PAYLOAD_SIZE;
     }
     data->bufDataType = wstClient->bufDataType;
+    // 是有可能取不到数据的
+    if (data->len <= 0) {
+        return WST_SUCCESSFUL;
+    }
 
-    if (data->bufDataType == LWS_WRITE_TEXT) {
+    if  (data->bufDataType == LWS_WRITE_TEXT) {
         // 坚持打印 payload: 用 %.*s 以 data->len 为界, 缓冲区无 NUL 结尾也不会越界读.
         // 风险备注: payload 可能包含敏感信息, 控制字符可能污染终端或日志.
         lwsl_wsi_user(wsi, "idx %u send text len %d, data %.*s", wstClient->callbackIndex, data->len, data->len,
             (char *) &data->buf[LWS_PRE]);
-    } else {
+    } else if (data->bufDataType == LWS_WRITE_BINARY) {
         lwsl_wsi_user(wsi, "idx %u send binary len %d", wstClient->callbackIndex, data->len);
+    } else {
+        lwsl_wsi_err(wsi, "idx %u invalid send type %d, dropped", wstClient->callbackIndex, data->bufDataType);
+        return WST_SUCCESSFUL;
     }
 
-    if (data->len > 0) {
-        int n = lws_write(wsi, &data->buf[LWS_PRE], (size_t) data->len, data->bufDataType);
-        if (n < 0 || n < data->len) {
-            lwsl_wsi_err(wsi, "idx %u lws_write failed: wrote %d of %d", wstClient->callbackIndex, n, data->len);
-            return WST_FAILED;
-        }
+    int n = lws_write(wsi, &data->buf[LWS_PRE], (size_t) data->len, data->bufDataType);
+    if (n < 0 || n < data->len) {
+        lwsl_wsi_err(wsi, "idx %u lws_write failed: wrote %d of %d", wstClient->callbackIndex, n, data->len);
+        return WST_FAILED;
     }
 
     return ret;
@@ -351,7 +352,6 @@ int ws_client_callback_closed(struct lws *wsi, WstClient *wstClient)
         return WST_FAILED;
     }
 
-    unsigned short callbackIndex = wstClient->callbackIndex;
     int isCurrent = (wstClient->wsi == NULL || wstClient->wsi == wsi);
 
     if (wstClient->wsi == wsi) {
@@ -367,7 +367,7 @@ int ws_client_callback_closed(struct lws *wsi, WstClient *wstClient)
 
     // 在用户回调前解绑 opaque, 用户可在回调中释放或复用 WstClient.
     lws_set_opaque_user_data(wsi, NULL);
-    return g_eventCallback(callbackIndex, WST_MSGTYPE_DISCONNECTED);
+    return g_eventCallback(wstClient->callbackIndex, WST_MSGTYPE_DISCONNECTED);
 }
 
 
@@ -403,6 +403,7 @@ int ws_client_callback(struct lws *wsi, enum lws_callback_reasons reason, void *
             break;
         case LWS_CALLBACK_CLIENT_APPEND_HANDSHAKE_HEADER:
             ret = ws_client_callback_append_header(wsi, wstClient, in, len);
+            // todo 这里如果不特殊处理会怎样
             if (ret == WST_FAILED) {
                 char reason_text[] = "custom header append failed";
                 // v4.3.3 在握手生成失败时可直接销毁 wsi. 主动上报并解绑 opaque, 业务回调后不能再访问 client.
@@ -496,9 +497,10 @@ struct lws_vhost *create_vhost(const char *vhost_name, const char *certPath, Uri
         create_info.options |= LWS_SERVER_OPTION_DISABLE_IPV6;
     }
 
-    create_info.options |= LWS_SERVER_OPTION_DO_SSL_GLOBAL_INIT; // 此 vhost 专用于 TLS 客户端.
+    create_info.options |= LWS_SERVER_OPTION_DO_SSL_GLOBAL_INIT;
 
     if (certPath != NULL && certPath[0] != '\0') {
+        // 目前只能支持单向证书
         create_info.client_ssl_cert_filepath = certPath;
     }
 
@@ -602,11 +604,13 @@ int WstConnect(WstClient *wstClient)
 
     // 连接建立和异步关闭期间都保留 wsi, 防止旧连接与新连接共用 WstClient.
     if (wstClient->wsi != NULL) {
-        lwsl_cx_err(g_context, "idx %u wsi already exists, reject duplicate connect", wstClient->callbackIndex);
+        lwsl_cx_err(g_context, "idx %u wsi already exists, reject duplicate connect to server %s", wstClient->callbackIndex,
+            wstClient->serverUri);
         return WST_ALREADY_CONNECTED;
     }
 
-    lwsl_cx_user(g_context, "connect to server %s with certPath %s", wstClient->serverUri, wstClient->certPath);
+    lwsl_cx_user(g_context, "idx %u connect to server %s with certPath %s", wstClient->callbackIndex,
+        wstClient->serverUri, wstClient->certPath);
 
     int serverUriType = (int) wstClient->serverUriType;
     if (serverUriType < URI_TYPE_IPV4 || serverUriType >= URI_TYPE_BUTT) {
@@ -672,10 +676,9 @@ int WstConnect(WstClient *wstClient)
     return WST_SUCCESSFUL;
 }
 
-void WstPoll()
+int WstPoll(void)
 {
-    // -1表示立即返回;0表示智能阻塞
-    lws_service(g_context, -1);
+    return lws_service(g_context, -1); // 非阻塞轮询, 保留 lws 的服务结果供调用方决定是否继续.
 }
 
 int WstSend(WstClient *wstClient)
@@ -683,8 +686,8 @@ int WstSend(WstClient *wstClient)
     if (wstClient == NULL || wstClient->wsi == NULL) {
         return WST_INPUT_NULL;
     }
-    lws_callback_on_writable(wstClient->wsi);
-    return WST_SUCCESSFUL;
+    // lws 返回 0 表示连接不可写, 负值表示调度失败. 正值仅表示请求已接受, 多次请求可能合并.
+    return lws_callback_on_writable(wstClient->wsi) > 0 ? WST_SUCCESSFUL : WST_FAILED;
 }
 
 int WstDisconnect(WstClient *wstClient)

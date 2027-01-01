@@ -463,6 +463,9 @@ static void test_init_normal(void)
 {
     int rc = WstInit(evt_callback, log2file);
     EXPECT("init: 正常初始化 => WST_SUCCESSFUL", rc == WST_SUCCESSFUL);
+    if (rc == WST_SUCCESSFUL) {
+        EXPECT("poll: 初始化后非阻塞轮询返回 0", WstPoll() == 0);
+    }
 }
 
 static void test_init_double(void)
@@ -684,6 +687,8 @@ static void test_empty_writeable(void)
     int target_w = g_clientCtx[idx].writeable_count + 1;
     int rc = WstSend(&g_clients[idx]);
     EXPECT("empty-writeable: WstSend 返回 SUCCESS", rc == WST_SUCCESSFUL);
+    // 两次请求之间没有轮询, 允许 lws 合并请求, 只等待一次可写通知.
+    EXPECT("empty-writeable: 重复调度仍被接受", WstSend(&g_clients[idx]) == WST_SUCCESSFUL);
     EXPECT("empty-writeable: WRITEABLE 回调被触发",
            wait_until(&g_clientCtx[idx].writeable_count, target_w, 2000));
 
@@ -1028,6 +1033,37 @@ static void test_clamp_send_len(void)
     wait_until(&c->disconnect_count, 1, 3000);
 }
 
+static void test_invalid_send_type(void)
+{
+    const int idx = 14;
+    ClientCtx *c = &g_clientCtx[idx];
+    char uri[64];
+    snprintf(uri, sizeof(uri), "ws://127.0.0.1:%d/", TEST_PORT_WS);
+    if (!do_connect_and_wait(idx, uri, URI_TYPE_IPV4, 3000)) {
+        EXPECT("invalid-send-type: 建链", 0);
+        return;
+    }
+
+    int bytes_before = g_srv_total_recv_bytes;
+    int target = c->writeable_count + 1;
+    // NO_FIN 是 lws 支持的分片标志, 但 WstSend 只允许发送完整消息.
+    queue_send(idx, "drop", 4, LWS_WRITE_TEXT | LWS_WRITE_NO_FIN);
+    int requested = WstSend(&g_clients[idx]) == WST_SUCCESSFUL;
+    int handled = requested && wait_until(&c->writeable_count, target, 2000) && !c->pending_send;
+    EXPECT("invalid-send-type: 业务回调已提交非法类型", handled);
+
+    // 等待同一连接上的后续回显, 确保服务端已处理此前发送的所有数据.
+    const char msg[] = "still-alive";
+    const int len = (int) sizeof(msg) - 1;
+    int echoed = do_send_and_wait_echo(idx, msg, len, LWS_WRITE_TEXT, 3000);
+    EXPECT("invalid-send-type: 同一连接正常回显后续文本", echoed && c->last_recv_type == LWS_WRITE_TEXT &&
+        c->last_recv_len == len && !memcmp(c->last_recv, msg, (size_t) len));
+    EXPECT("invalid-send-type: 服务端仅收到合法消息", g_srv_total_recv_bytes - bytes_before == len);
+
+    WstDisconnect(&g_clients[idx]);
+    EXPECT("invalid-send-type: 正常断开", wait_until(&c->disconnect_count, 1, 3000));
+}
+
 static void test_text_overflow_discard(void)
 {
     int idx = 15;
@@ -1262,6 +1298,7 @@ static void run_all_tests(void)
     test_param_validation();
 
     /* 需要服务端的用例 */
+    test_invalid_send_type();
     test_connect_error_unreachable();
     test_invalid_uri();
     test_invalid_headers();
